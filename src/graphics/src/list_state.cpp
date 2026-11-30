@@ -1,0 +1,169 @@
+// Los métodos de estado de la lista, con sus argumentos.
+//
+// Además de contarse como el resto, apuntan cada llamada (ver lt/graphics/capture.h) si
+// el hilo que llama está apuntando: es lo que usa el port para comparar lo que manda a
+// la lista una función del motor con lo que mandaría la nuestra. Forma de los
+// argumentos, de `crates/victory-gpu/src/list.rs` de la capa de referencia y de lo que
+// pasa el código del juego en cada llamada.
+#include "list.h"
+
+#include <cstring>
+
+#include "lt/graphics/capture.h"
+
+namespace lt::graphics {
+
+namespace {
+
+using capture::record;
+
+#define LT_CALLER reinterpret_cast<std::uint64_t>(_ReturnAddress())
+
+std::uint64_t present(const void* pointer)
+{
+    return pointer != nullptr ? 1 : 0;
+}
+
+std::uint64_t bits(float value)
+{
+    std::uint32_t out;
+    static_assert(sizeof(out) == sizeof(value));
+    std::memcpy(&out, &value, sizeof(out));
+    return out;
+}
+
+// Un valor de 32 bits: topología, referencia de plantilla, valores de la consola.
+template <unsigned Position, unsigned Slot>
+void WINAPI one_u32(This, std::uint32_t value)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {value});
+}
+
+// Un valor de 64 bits o un objeto: operación de dibujo, firma raíz, valores de la consola.
+template <unsigned Position, unsigned Slot>
+void WINAPI one_u64(This, std::uint64_t value)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {value});
+}
+
+// Raíz y valor de 64 bits: tablas de recursos y búferes por raíz.
+template <unsigned Position, unsigned Slot>
+void WINAPI root_u64(This, std::uint32_t root, std::uint64_t value)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {root, value});
+}
+
+// Una constante de raíz suelta.
+template <unsigned Position, unsigned Slot>
+void WINAPI root_constant(This, std::uint32_t root, std::uint32_t value, std::uint32_t offset)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {root, value, offset});
+}
+
+// Cuántos y dónde: visores (6 números) y rectángulos de recorte (4).
+template <unsigned Position, unsigned Slot, std::size_t Stride>
+void WINAPI counted(This, std::uint32_t count, const void* items)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {count, present(items)}, items, items != nullptr ? count * Stride : 0);
+}
+
+// Un bloque de 16 bytes: factor de mezcla, vista del búfer de índices.
+template <unsigned Position, unsigned Slot>
+void WINAPI block16(This, const void* block)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {present(block)}, block, block != nullptr ? 16 : 0);
+}
+
+template <unsigned Position, unsigned Slot>
+void WINAPI root_constants(This, std::uint32_t root, std::uint32_t count, const void* values, std::uint32_t offset)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {root, count, present(values), offset}, values, values != nullptr ? count * 4 : 0);
+}
+
+template <unsigned Position, unsigned Slot>
+void WINAPI vertex_buffers(This, std::uint32_t start, std::uint32_t count, const void* views)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {start, count, present(views)}, views, views != nullptr ? count * 16 : 0);
+}
+
+// Destinos: las asas de color (una sola si van seguidas) y la de profundidad.
+template <unsigned Position, unsigned Slot>
+void WINAPI targets(This, std::uint32_t count, const std::uint64_t* colors, BOOL single, const std::uint64_t* depth)
+{
+    tally(Kind::list, Position);
+    const std::size_t color_bytes = colors == nullptr ? 0 : (single != FALSE ? 1u : count) * 8u;
+    record(Slot, LT_CALLER, {count, present(colors), static_cast<std::uint32_t>(single), present(depth)}, colors,
+        color_bytes, depth, depth != nullptr ? 8 : 0);
+}
+
+// Dos números de coma flotante (límites de profundidad, deducido).
+template <unsigned Position, unsigned Slot>
+void WINAPI two_floats(This, float first, float second)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {bits(first), bits(second)});
+}
+
+// Un valor y un par de 32 bits que lo acompaña (método de la consola sin identificar).
+template <unsigned Position, unsigned Slot>
+void WINAPI value_pair(This, std::uint32_t value, const void* pair)
+{
+    tally(Kind::list, Position);
+    record(Slot, LT_CALLER, {value, present(pair)}, pair, pair != nullptr ? 8 : 0);
+}
+
+#undef LT_CALLER
+
+// Las listas nuevas tienen dos métodos más detrás de los borrados: la misma regla que
+// `placed` en list.cpp.
+constexpr unsigned newer_slot(unsigned position)
+{
+    return position >= 59 ? position + 2 : position;
+}
+
+} // namespace
+
+void fill_state_methods(Table& made, bool newer)
+{
+    made[20] = slot(&one_u32<20, 20>);             // topología
+    made[21] = slot(&counted<21, 21, 24>);         // visores
+    made[22] = slot(&counted<22, 22, 16>);         // recortes
+    made[23] = slot(&block16<23, 23>);             // factor de mezcla
+    made[24] = slot(&one_u32<24, 24>);             // referencia de plantilla
+    made[25] = slot(&one_u64<25, 25>);             // operación de dibujo
+    made[33] = slot(&one_u64<33, 33>);             // firma raíz de cálculo
+    made[34] = slot(&one_u64<34, 34>);             // firma raíz de dibujo
+    made[35] = slot(&root_u64<35, 35>);            // tabla de recursos, cálculo
+    made[36] = slot(&root_u64<36, 36>);            // tabla de recursos, dibujo
+    made[37] = slot(&root_constant<37, 37>);       // constante de raíz, cálculo
+    made[38] = slot(&root_constant<38, 38>);       // constante de raíz, dibujo
+    made[39] = slot(&root_constants<39, 39>);      // constantes de raíz, cálculo
+    made[40] = slot(&root_constants<40, 40>);      // constantes de raíz, dibujo
+    made[41] = slot(&root_u64<41, 41>);            // búfer de constantes por raíz, cálculo
+    made[42] = slot(&root_u64<42, 42>);            // búfer de constantes por raíz, dibujo
+    made[43] = slot(&root_u64<43, 43>);            // búfer de lectura por raíz, cálculo
+    made[44] = slot(&root_u64<44, 44>);            // búfer de lectura por raíz, dibujo
+    made[45] = slot(&root_u64<45, 45>);            // búfer de escritura por raíz, cálculo
+    made[46] = slot(&root_u64<46, 46>);            // búfer de escritura por raíz, dibujo
+    made[47] = slot(&block16<47, 47>);             // búfer de índices
+    made[48] = slot(&vertex_buffers<48, 48>);      // búferes de vértices
+    made[50] = slot(&targets<50, 50>);             // destinos
+    if (newer) {
+        // Métodos de la capa nueva que el juego llama al volcar estado. Qué son 75, 126
+        // y 142 no se sabe todavía; 70 parece los límites de profundidad.
+        made[newer_slot(68)] = slot(&two_floats<68, newer_slot(68)>);
+        made[newer_slot(73)] = slot(&one_u32<73, newer_slot(73)>);
+        made[newer_slot(124)] = slot(&value_pair<124, newer_slot(124)>);
+        made[142] = slot(&one_u64<142, 142>);
+    }
+}
+
+} // namespace lt::graphics

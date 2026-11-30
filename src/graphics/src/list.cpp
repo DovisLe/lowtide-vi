@@ -1,0 +1,304 @@
+// Listas de órdenes y sus reservas.
+//
+// La lista tiene la forma que lee el código del juego: detrás de la cabecera van el
+// cursor de escritura y sus límites, y un bloque de estado que el juego usa para
+// escribir órdenes por su cuenta. Con cursor y límites a cero no cabe nada, así que
+// todas las órdenes llegan por la tabla, que es donde este dispositivo las escucha.
+// Orden de la tabla y forma de los argumentos, de `crates/victory-gpu/src/list.rs` de
+// la capa de referencia.
+#include "list.h"
+
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+#include <malloc.h>
+
+#include "descriptor.h"
+#include "device.h"
+#include "host/host.h"
+
+namespace lt::graphics {
+
+namespace {
+
+struct Allocator {
+    Object object;
+    std::uint32_t kind = 0;
+};
+
+struct List {
+    Object object;
+    std::uint32_t kind = 0;
+    std::uint32_t unused = 0;
+    std::uint64_t put[5] = {}; // cursor y cuatro límites: todo a cero
+    // Estado que el juego lee y escribe por su cuenta (cabeceras por raíz, copia de la
+    // operación de dibujo actual...). Su tamaño real no se conoce: sobra sitio.
+    std::uint8_t console_state[0xfc0] = {};
+    // Lo nuestro, detrás de la forma de la consola.
+    std::mutex mutex;
+    std::vector<void*> uploads;
+    // Las órdenes que la tarjeta sabe ejecutar, en nuestro formato, hasta el reinicio.
+    host::Recording recording;
+
+    ~List()
+    {
+        for (void* block : uploads) {
+            _aligned_free(block);
+        }
+    }
+};
+static_assert(offsetof(List, put) == 0x18);
+static_assert(offsetof(List, console_state) == 0x40);
+
+List& list_of(This self)
+{
+    return *reinterpret_cast<List*>(self);
+}
+
+void free_uploads(List& list)
+{
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    for (void* block : list.uploads) {
+        _aligned_free(block);
+    }
+    list.uploads.clear();
+    list.recording.clear();
+}
+
+std::uint32_t WINAPI list_type(This self)
+{
+    return list_of(self).kind;
+}
+
+HRESULT WINAPI reset(This self, This, This)
+{
+    tally(Kind::list, 10);
+    free_uploads(list_of(self));
+    return S_OK;
+}
+
+HRESULT WINAPI reset_x(This self, This, This, std::uint32_t)
+{
+    tally(Kind::list, 137);
+    free_uploads(list_of(self));
+    return S_OK;
+}
+
+std::uint64_t card_clock()
+{
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    const std::uint64_t ticks = static_cast<std::uint64_t>(now.QuadPart);
+    const std::uint64_t per_second = static_cast<std::uint64_t>(frequency.QuadPart);
+    return ticks / per_second * 100'000'000ull + ticks % per_second * 100'000'000ull / per_second;
+}
+
+// Lo que la tarjeta escribiría al llegar a ese punto de la lista. Sin tarjeta, se
+// escribe al momento, si la memoria está ahí.
+void card_write(std::uint64_t address, std::uint64_t value, std::size_t bytes)
+{
+    if (address == 0) {
+        return;
+    }
+    if (!writable(address, bytes)) {
+        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::memcpy(reinterpret_cast<void*>(address), &value, bytes);
+    counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+}
+
+void WINAPI write32(This, std::uint64_t address, std::uint32_t value, std::uint32_t, std::uint32_t)
+{
+    tally(Kind::list, 69);
+    card_write(address, value, 4);
+}
+
+void WINAPI write64(This, std::uint64_t address, std::uint64_t value, std::uint32_t, std::uint32_t flags)
+{
+    tally(Kind::list, 70);
+    enum : std::uint32_t { card_timestamp = 1, system_timestamp = 2 };
+    if (flags == card_timestamp) {
+        value = card_clock();
+    } else if (flags == system_timestamp) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        value = static_cast<std::uint64_t>(now.QuadPart);
+    }
+    card_write(address, value, 8);
+}
+
+// Copia entre dos direcciones que haría la tarjeta.
+void WINAPI copy_memory(This, std::uint64_t destination, std::uint64_t source, std::uint64_t length, std::uint32_t)
+{
+    tally(Kind::list, 60);
+    if (destination == 0 || source == 0 || length == 0) {
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(length);
+    if (!writable(destination, bytes) || !writable(source, bytes)) {
+        counters().card_writes_skipped.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::memmove(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source), bytes);
+    counters().card_writes_done.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Memoria de la lista hasta que se reinicie: el procesador la escribe y la tarjeta la
+// leería en la misma dirección.
+void* WINAPI allocate_upload(This self, std::uint64_t size, std::uint64_t alignment)
+{
+    tally(Kind::list, 148);
+    const std::size_t align = alignment < 16 ? 16 : static_cast<std::size_t>(alignment);
+    if (self == nullptr || (align & (align - 1)) != 0 || size == 0) {
+        return nullptr;
+    }
+    void* block = _aligned_malloc(static_cast<std::size_t>(size), align);
+    if (block == nullptr) {
+        return nullptr;
+    }
+    std::memset(block, 0, static_cast<std::size_t>(size));
+    List& list = list_of(self);
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    list.uploads.push_back(block);
+    return block;
+}
+
+// Borrar un destino de color: (vista, color, cuántos rectángulos, rectángulos). Se
+// apunta para la tarjeta si la hay; con rectángulos se borra entero igualmente.
+void WINAPI clear_colour(This self, std::uint64_t handle, const float* colour, std::uint32_t, const void*)
+{
+    tally(Kind::list, 52);
+    if (!host::active() || colour == nullptr) {
+        return;
+    }
+    host::Op op;
+    op.kind = host::OpKind::clear_colour;
+    if (!target_of(handle, op.resource, op.view_format)) {
+        return;
+    }
+    std::memcpy(op.colour, colour, sizeof(op.colour));
+    List& list = list_of(self);
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    list.recording.push_back(op);
+}
+
+// Las listas nuevas tienen dos métodos más detrás de los borrados: todo lo que va de la
+// posición 59 en adelante está dos más allá.
+unsigned placed(unsigned position, bool newer)
+{
+    return newer && position >= 59 ? position + 2 : position;
+}
+
+template <unsigned... Position>
+void fill_heard(Table& made, bool newer)
+{
+    ((made[placed(Position, newer)] = heard<Kind::list, Position>()), ...);
+}
+
+Table build_list_table(bool newer)
+{
+    Table made = missing_table<Kind::list>();
+    fill_object_methods(made);
+    made[0] = slot(&query_created<Kind::list>);
+    made[2] = slot(&release_owned<List>);
+    made[7] = slot(&parent_device);
+    made[8] = slot(&list_type);
+    made[10] = slot(&reset);
+    // Órdenes que se escuchan y se cuentan: cierre, dibujos, copias, estado, enlaces,
+    // destinos, borrados, consultas, esperas y avisos.
+    fill_heard<9, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+        41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 59, 68, 71, 72, 73, 78, 83, 84, 98, 99, 124, 127, 129, 130>(made,
+        newer);
+    made[52] = slot(&clear_colour);
+    made[placed(60, newer)] = slot(&copy_memory);
+    made[placed(69, newer)] = slot(&write32);
+    made[placed(70, newer)] = slot(&write64);
+    made[placed(137, newer)] = slot(&reset_x);
+    if (newer) {
+        made[142] = heard<Kind::list, 142>(); // valor de 64 bits que el juego da al volcar estado
+        made[146] = heard<Kind::list, 146>(); // barreras por grupos
+        made[148] = slot(&allocate_upload);
+    }
+    fill_state_methods(made, newer); // los de estado, con sus argumentos (list_state.cpp)
+    return made;
+}
+
+const Table& allocator_table()
+{
+    static const Table built = [] {
+        Table made = missing_table<Kind::allocator>();
+        fill_object_methods(made);
+        made[0] = slot(&query_created<Kind::allocator>);
+        made[2] = slot(&release_owned<Allocator>);
+        made[7] = slot(&parent_device);
+        made[8] = heard<Kind::allocator, 8>(); // reinicio: no hay nada grabado que soltar
+        made[9] = heard<Kind::allocator, 9>(); // aviso de reparto de memoria
+        return made;
+    }();
+    return built;
+}
+
+HRESULT new_list(std::uint32_t kind, This allocator, const Guid* asked, This* out)
+{
+    if (allocator == nullptr) {
+        return E_INVALIDARG;
+    }
+    static const Table older = build_list_table(false);
+    static const Table newer = build_list_table(true);
+    List* list = new List;
+    list->object.table = (newer_layouts() ? newer : older).data();
+    list->kind = kind;
+    return hand_out(Kind::list, list, asked, out);
+}
+
+// La descripción de lista de la consola.
+struct ListDescription {
+    std::uint32_t kind;
+    std::uint32_t flags;
+    std::uint32_t nodes;
+    std::uint32_t barrier_batch;
+};
+
+} // namespace
+
+void list_submit(This list)
+{
+    if (list == nullptr || !host::active()) {
+        return;
+    }
+    List& submitted = list_of(list);
+    const std::lock_guard<std::mutex> lock(submitted.mutex);
+    host::replay(submitted.recording);
+}
+
+HRESULT WINAPI allocator_create(This, std::uint32_t kind, const Guid* asked, This* out)
+{
+    tally(Kind::device, 9);
+    Allocator* allocator = new Allocator;
+    allocator->object.table = allocator_table().data();
+    allocator->kind = kind;
+    return hand_out(Kind::allocator, allocator, asked, out);
+}
+
+// Las listas nacen abiertas.
+HRESULT WINAPI list_create(This, std::uint32_t, std::uint32_t kind, This allocator, This, const Guid* asked,
+    This* out)
+{
+    tally(Kind::device, 12);
+    return new_list(kind, allocator, asked, out);
+}
+
+HRESULT WINAPI list_create_x(This, const void* description, This allocator, This, const Guid* asked, This* out)
+{
+    tally(Kind::device, 73);
+    if (description == nullptr) {
+        return E_INVALIDARG;
+    }
+    return new_list(static_cast<const ListDescription*>(description)->kind, allocator, asked, out);
+}
+
+} // namespace lt::graphics

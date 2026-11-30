@@ -1,0 +1,5 @@
+; Biblioteca inexistente a propósito: de aquí solo sale una biblioteca de importación.
+LIBRARY lt_absent_console
+EXPORTS
+    fx_absent_query
+    fx_absent_notify

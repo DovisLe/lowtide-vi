@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "lt/loader/title_loader.h"
+
+// El lado gráfico: los objetos que el juego recibe cuando pide el dispositivo de la
+// consola.
+//
+// Por ahora es un dispositivo que escucha: contesta lo que el juego necesita para
+// seguir, apunta lo que se le pide y no dibuja nada. Un método que todavía no está
+// escrito para la ejecución y dice cuál es, igual que una función importada sin nadie
+// detrás. Qué espera el juego de cada método se ha leído en la capa de referencia
+// (cool_fox, GPL-3.0-or-later, `crates/victory-gpu`).
+namespace lt::graphics {
+
+std::vector<loader::OwnExport> graphics_exports();
+
+// Lo que el juego ve como su televisor y su tarjeta. La consola anuncia el televisor al
+// que está conectada; la memoria es la que la consola da a los juegos (el modelo
+// pequeño no distingue memoria de tarjeta).
+struct DisplayOptions {
+    std::uint32_t width = 1920;
+    std::uint32_t height = 1080;
+    std::uint64_t card_memory = 0;
+    std::uint64_t shared_memory = 7776ull << 20;
+};
+void set_display(const DisplayOptions& options);
+
+// La tarjeta de verdad debajo del dispositivo (opcional). Sin ella el dispositivo solo
+// escucha. Con ella, lo que el juego borra y presenta llega a su ventana; los dibujos
+// todavía no. Falso, con el motivo, si la máquina no puede.
+struct HostOptions {
+    bool software = false; // el adaptador por software de Windows, para pruebas
+};
+bool start_host(const HostOptions& options, std::string& error);
+void stop_host();
+
+// De dónde sale la memoria de los recursos que la piden al dispositivo: del reparto
+// general de la consola, que el juego desvía a sus propios almacenes y contabiliza.
+using AllocateRoutine = void* (*)(std::size_t size, std::uint64_t attributes);
+using ReleaseRoutine = void (*)(void* address, std::uint64_t attributes);
+void set_card_allocator(AllocateRoutine allocate, ReleaseRoutine release);
+
+// Lo que se avisa cuando el juego pide algo que no está escrito.
+struct Stop {
+    const char* object = "";           // sobre qué clase de objeto
+    unsigned slot = 0;                 // posición del método en su tabla
+    std::uint64_t caller = 0;          // dirección de retorno de quien llamó
+    bool interface_asked = false;      // no es un método: se pidió una interfaz desconocida
+    std::uint8_t interface_id[16] = {}; // cuál, tal como está en memoria
+};
+
+// Si el que escucha vuelve, el método contesta «no implementado» y el juego sigue.
+using StopHandler = void (*)(const Stop& stop, void* context);
+void set_stop_handler(StopHandler handler, void* context);
+
+// Cuántas veces se ha llamado a cada método escrito.
+struct MethodCalls {
+    const char* object = "";
+    unsigned slot = 0;
+    std::uint64_t calls = 0;
+};
+std::vector<MethodCalls> method_calls();
+
+// Cuentas generales, una frase por línea.
+std::vector<std::string> summary();
+
+} // namespace lt::graphics

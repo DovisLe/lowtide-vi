@@ -1,0 +1,17 @@
+# Compilación
+build/
+build-*/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Datos de trabajo locales
+local/
+*.log
+
+# Nada del juego entra en el repositorio (ver NOTICE.md)
+*.exe
+*.dll
+*.rpf
+*.ttpf
+*.bin

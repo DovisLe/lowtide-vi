@@ -1,0 +1,41 @@
+; Exportaciones del "título" de prueba. La lista debe coincidir con la de
+; fixture_main.cpp (la autocomprobación falla si no) y con la de README.md.
+EXPORTS
+    fx_riprel_global
+    fx_cxx_throw
+    fx_cxx_middle
+    fx_cxx_catch
+    fx_seh_fault
+    fx_seh_filter
+    fx_seh_guard
+    fx_tls_touch
+    fx_tls_cell
+    fx_tls_owner_id
+    fx_tls_stat
+    fx_tls_callback
+    fx_thread_body
+    fx_thread_native
+    fx_thread_std
+    fx_virtual_make
+    fx_virtual_call
+    fx_op_add
+    fx_op_sub
+    fx_op_xor
+    fx_op_rol
+    fx_table_call
+    fx_switch_dense
+    fx_asm_frame
+    fx_asm_leaf
+    fx_asm_tls_base
+    fx_asm_ret
+    fx_asm_backedge
+    fx_asm_riprel
+    fx_asm_call_target
+    fx_asm_call_first
+    fx_asm_short_branch
+    fx_asm_scan_clwb
+    fx_asm_scan_clzero
+    fx_asm_zero_lines
+    fx_asm_insert_field
+    fx_riprel_cell DATA
+    fx_op_table DATA

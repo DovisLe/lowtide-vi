@@ -1,0 +1,7 @@
+#!/bin/sh
+# Gancho de git: delega en guard.sh, que vive un directorio más arriba.
+case $0 in
+    */*) dir=${0%/*} ;;
+    *) dir=. ;;
+esac
+exec sh "$dir/../guard.sh" --staged
