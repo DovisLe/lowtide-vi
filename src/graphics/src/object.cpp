@@ -1,6 +1,7 @@
 #include "object.h"
 
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <iterator>
 #include <mutex>
@@ -9,6 +10,7 @@
 
 #include "descriptor.h"
 #include "host/host.h"
+#include "host/shaders.h"
 #include "lt/graphics/graphics.h"
 #include "xg.h"
 #include "pipeline.h"
@@ -311,6 +313,48 @@ bool start_host(const HostOptions& options, std::string& error)
 void stop_host()
 {
     host::stop();
+}
+
+bool use_shader_cache(const std::filesystem::path& description, std::string& error)
+{
+    std::ifstream file(description);
+    if (!file) {
+        error = "no hay fichero que describa la caché de sombreadores";
+        return false;
+    }
+    std::string folder;
+    std::vector<host::Digest> translations;
+    bool readable = true;
+    for (std::string line; std::getline(file, line);) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const std::size_t tab = line.find('\t');
+        if (line.empty() || line[0] == '#' || tab == std::string::npos) {
+            continue;
+        }
+        const std::string name = line.substr(0, tab);
+        const std::string value = line.substr(tab + 1);
+        if (name == "cache") {
+            folder = value;
+        } else if (name == "translation") {
+            host::Digest digest;
+            readable = host::from_hex(value, digest) && readable;
+            translations.push_back(digest);
+        }
+    }
+    if (folder.empty() || translations.empty() || !readable) {
+        error = "el fichero de la caché de sombreadores no da `cache` y `translation` (64 dígitos hexadecimales)";
+        return false;
+    }
+    std::error_code failed;
+    const std::filesystem::path path(std::u8string(folder.begin(), folder.end()));
+    if (!std::filesystem::is_directory(path, failed)) {
+        error = "la carpeta de la caché de sombreadores no existe";
+        return false;
+    }
+    host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations)));
+    return true;
 }
 
 void set_stop_handler(StopHandler handler, void* context)

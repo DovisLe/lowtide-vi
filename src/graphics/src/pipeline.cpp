@@ -7,10 +7,14 @@
 // `crates/victory-gpu/src/pipeline.rs` de la capa de referencia.
 #include "pipeline.h"
 
+#include <algorithm>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
+
+#include "host/shaders.h"
 
 namespace lt::graphics {
 
@@ -44,7 +48,11 @@ struct Pipeline {
 static_assert(offsetof(Pipeline, packet) == 0x10);
 
 std::mutex g_mutex;
-std::set<std::uint64_t> g_shaders; // por huella de contenido
+// Cada sombreador distinto que da el juego, por el resumen de su contenido, y si la
+// caché de traducciones lo tiene.
+std::map<host::Digest, int> g_shaders; // con cuál de las huellas de la caché está, o -1
+constexpr unsigned translations_counted = 4;
+std::atomic<std::uint64_t> g_shaders_cached[translations_counted] = {};
 std::atomic<std::uint64_t> g_shader_bytes{0};
 std::atomic<std::uint64_t> g_graphics{0};
 std::atomic<std::uint64_t> g_compute{0};
@@ -126,13 +134,22 @@ void note_shader(const Bytecode& bytecode)
             return;
         }
     }
-    std::uint64_t hash = 14695981039346656037ull;
-    for (std::size_t index = 0; index < bytecode.size; ++index) {
-        hash = (hash ^ bytecode.code[index]) * 1099511628211ull;
+    const std::span<const std::uint8_t> code(bytecode.code, bytecode.size);
+    const host::Digest name = host::ShaderStore::name(code);
+    {
+        const std::lock_guard<std::mutex> lock(g_mutex);
+        if (!g_shaders.emplace(name, -1).second) {
+            return;
+        }
     }
-    const std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_shaders.insert(hash).second) {
-        g_shader_bytes.fetch_add(bytecode.size, std::memory_order_relaxed);
+    g_shader_bytes.fetch_add(bytecode.size, std::memory_order_relaxed);
+    const host::ShaderStore* store = host::store();
+    const int which = store != nullptr ? store->has(code) : -1;
+    if (which >= 0) {
+        g_shaders_cached[std::min<unsigned>(static_cast<unsigned>(which), translations_counted - 1)].fetch_add(1,
+            std::memory_order_relaxed);
+        const std::lock_guard<std::mutex> lock(g_mutex);
+        g_shaders[name] = which;
     }
 }
 
@@ -266,6 +283,18 @@ std::vector<std::string> pipeline_summary()
         if (!g_shaders.empty()) {
             out.push_back("sombreadores distintos recibidos: " + std::to_string(g_shaders.size()) + " (" +
                           std::to_string(value(g_shader_bytes) >> 10) + " KiB)");
+            if (host::store() != nullptr) {
+                std::uint64_t cached = 0;
+                std::string each;
+                for (unsigned index = 0; index < translations_counted; ++index) {
+                    cached += value(g_shaders_cached[index]);
+                    if (index < host::store()->translations()) {
+                        each += (each.empty() ? "" : ", ") + std::to_string(value(g_shaders_cached[index]));
+                    }
+                }
+                out.push_back("sombreadores ya traducidos en la caché: " + std::to_string(cached) + " de " +
+                              std::to_string(g_shaders.size()) + " (por huella, en su orden: " + each + ")");
+            }
         }
     }
     std::string stages;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,13 @@ struct HostOptions {
 };
 bool start_host(const HostOptions& options, std::string& error);
 void stop_host();
+
+// Los sombreadores ya traducidos para la tarjeta: una caché en disco que el usuario llenó
+// antes con el traductor de la capa de referencia. El fichero que la describe es local
+// (`nombre<TAB>valor`): `cache`, la carpeta, y `translation`, la huella de 32 bytes del
+// traductor que la escribió, en hexadecimal (una línea por huella, la preferida antes).
+// Falso, con el motivo, si no hay o no vale.
+bool use_shader_cache(const std::filesystem::path& description, std::string& error);
 
 // De dónde sale la memoria de los recursos que la piden al dispositivo: del reparto
 // general de la consola, que el juego desvía a sus propios almacenes y contabiliza.

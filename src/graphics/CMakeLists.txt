@@ -21,8 +21,12 @@ add_library(lt_graphics STATIC
     src/display.cpp
     src/display.h
     src/fence.cpp
+    src/host/blake3.cpp
+    src/host/blake3.h
     src/host/host.cpp
     src/host/host.h
+    src/host/shaders.cpp
+    src/host/shaders.h
     src/fence.h
     src/frame.cpp
     src/frame.h
@@ -96,3 +100,18 @@ endif()
 
 add_test(NAME lt_graphics_host_tests COMMAND lt_graphics_host_tests)
 set_tests_properties(lt_graphics_host_tests PROPERTIES TIMEOUT 120)
+
+# El almacén de sombreadores ya traducidos.
+add_executable(lt_shader_store_tests
+    tests/shader_store_tests.cpp)
+target_link_libraries(lt_shader_store_tests PRIVATE lt_graphics)
+target_include_directories(lt_shader_store_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(lt_shader_store_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(lt_shader_store_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_test(NAME lt_shader_store_tests COMMAND lt_shader_store_tests)
+set_tests_properties(lt_shader_store_tests PROPERTIES TIMEOUT 120)
