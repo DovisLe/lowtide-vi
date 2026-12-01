@@ -10,6 +10,7 @@
 
 #include "descriptor.h"
 #include "host/host.h"
+#include "host/memory.h"
 #include "host/shaders.h"
 #include "lt/graphics/graphics.h"
 #include "xg.h"
@@ -313,6 +314,39 @@ bool start_host(const HostOptions& options, std::string& error)
 void stop_host()
 {
     host::stop();
+}
+
+namespace {
+
+std::atomic<MemoryLocator> g_memory_locator{nullptr};
+
+bool locate(std::uint64_t address, host::Located& out)
+{
+    const MemoryLocator locator = g_memory_locator.load(std::memory_order_acquire);
+    GameMemoryPlace place;
+    if (locator == nullptr || !locator(address, place)) {
+        return false;
+    }
+    out.lot = place.lot;
+    out.section = place.section;
+    out.lot_bytes = place.lot_bytes;
+    out.offset = place.offset;
+    out.run = place.run;
+    out.openable = place.openable;
+    return true;
+}
+
+} // namespace
+
+void set_memory_locator(MemoryLocator locator)
+{
+    g_memory_locator.store(locator, std::memory_order_release);
+    host::set_locator(locator != nullptr ? &locate : nullptr);
+}
+
+bool save_frame(const std::filesystem::path& file)
+{
+    return host::save_presented(file.c_str());
 }
 
 bool use_shader_cache(const std::filesystem::path& description, std::string& error)

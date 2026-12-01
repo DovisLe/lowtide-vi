@@ -184,9 +184,77 @@ void WINAPI clear_colour(This self, std::uint64_t handle, const float* colour, s
         return;
     }
     std::memcpy(op.colour, colour, sizeof(op.colour));
-    List& list = list_of(self);
-    const std::lock_guard<std::mutex> lock(list.mutex);
-    list.recording.push_back(op);
+    list_record(self, op);
+}
+
+// Borrar un destino de profundidad: (vista, qué, profundidad, plantilla, rectángulos).
+void WINAPI clear_depth(This self, std::uint64_t handle, std::uint32_t flags, float depth, std::uint8_t stencil,
+    std::uint32_t, const void*)
+{
+    tally(Kind::list, 51);
+    if (!host::active()) {
+        return;
+    }
+    host::Op op;
+    op.kind = host::OpKind::clear_depth;
+    if (!depth_of(handle, op.resource, op.view_format)) {
+        return;
+    }
+    op.a = flags;
+    op.b = stencil;
+    op.colour[0] = depth;
+    list_record(self, op);
+}
+
+// Los montones de descriptores con los que trabajan las órdenes siguientes.
+void WINAPI set_heaps(This self, std::uint32_t count, const This* heaps)
+{
+    tally(Kind::list, 32);
+    if (!host::active() || heaps == nullptr) {
+        return;
+    }
+    host::HeapSpan spans[4];
+    std::uint32_t found = 0;
+    for (std::uint32_t index = 0; index < count && found < 4; ++index) {
+        found += heap_span(heaps[index], spans[found]) ? 1 : 0;
+    }
+    host::Op op;
+    op.kind = host::OpKind::heaps;
+    list_record(self, op, spans, found * sizeof(host::HeapSpan));
+}
+
+void WINAPI draw(This self, std::uint32_t vertices, std::uint32_t instances, std::uint32_t first, std::uint32_t first_instance)
+{
+    tally(Kind::list, 12);
+    if (host::active()) {
+        const std::uint32_t arguments[4] = {vertices, instances, first, first_instance};
+        host::Op op;
+        op.kind = host::OpKind::draw;
+        list_record(self, op, arguments, sizeof(arguments));
+    }
+}
+
+void WINAPI draw_indexed(This self, std::uint32_t indices, std::uint32_t instances, std::uint32_t first,
+    std::int32_t base_vertex, std::uint32_t first_instance)
+{
+    tally(Kind::list, 13);
+    if (host::active()) {
+        const std::uint32_t arguments[5] = {indices, instances, first, static_cast<std::uint32_t>(base_vertex), first_instance};
+        host::Op op;
+        op.kind = host::OpKind::draw_indexed;
+        list_record(self, op, arguments, sizeof(arguments));
+    }
+}
+
+void WINAPI dispatch(This self, std::uint32_t x, std::uint32_t y, std::uint32_t z)
+{
+    tally(Kind::list, 14);
+    if (host::active()) {
+        const std::uint32_t arguments[3] = {x, y, z};
+        host::Op op;
+        op.kind = host::OpKind::dispatch;
+        list_record(self, op, arguments, sizeof(arguments));
+    }
 }
 
 // Poner una operación de dibujo. Se apunta como el resto de métodos de estado y, si hay
@@ -204,9 +272,7 @@ void WINAPI set_pipeline(This self, This pipeline)
     if (op.pipeline == nullptr) {
         return;
     }
-    List& list = list_of(self);
-    const std::lock_guard<std::mutex> lock(list.mutex);
-    list.recording.push_back(op);
+    list_record(self, op);
 }
 
 // Las listas nuevas tienen dos métodos más detrás de los borrados: todo lo que va de la
@@ -236,6 +302,11 @@ Table build_list_table(bool newer)
     fill_heard<9, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 32, 33, 34, 35, 36, 37, 38, 39, 40,
         41, 42, 43, 44, 45, 46, 47, 48, 50, 51, 52, 59, 68, 71, 72, 73, 78, 83, 84, 98, 99, 124, 127, 129, 130>(made,
         newer);
+    made[12] = slot(&draw);
+    made[13] = slot(&draw_indexed);
+    made[14] = slot(&dispatch);
+    made[32] = slot(&set_heaps);
+    made[51] = slot(&clear_depth);
     made[52] = slot(&clear_colour);
     made[placed(60, newer)] = slot(&copy_memory);
     made[placed(69, newer)] = slot(&write32);
@@ -288,6 +359,13 @@ struct ListDescription {
 };
 
 } // namespace
+
+void list_record(This self, const host::Op& op, const void* payload, std::size_t bytes)
+{
+    List& list = list_of(self);
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    list.recording.add(op, payload, bytes);
+}
 
 void list_submit(This list)
 {

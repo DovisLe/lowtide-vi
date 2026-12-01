@@ -15,7 +15,7 @@ using Microsoft::WRL::ComPtr;
 std::atomic<Locator> g_locator{nullptr};
 
 constexpr std::uint64_t block_size = 4ull << 20;
-constexpr std::uint64_t align = 256; // lo que piden las constantes; vale para todo
+constexpr std::uint64_t align = 512; // lo que piden las copias a texturas; a las constantes les basta 256
 
 D3D12_RESOURCE_DESC buffer_description(std::uint64_t size, D3D12_RESOURCE_FLAGS flags)
 {
@@ -186,6 +186,20 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
     return true;
 }
 
+bool CardMemory::copy(std::uint64_t address, std::uint64_t size, Place& out)
+{
+    void* mapped = nullptr;
+    if (address == 0 || size == 0 || !take(size, out, mapped) ||
+        !copy_guarded(mapped, reinterpret_cast<const void*>(address), static_cast<std::size_t>(size))) {
+        ++views_unreadable_;
+        return false;
+    }
+    ++views_copied_;
+    ++copied_unaligned_;
+    bytes_copied_ += size;
+    return true;
+}
+
 bool CardMemory::scratch(std::uint64_t size, Place& out, void*& mapped)
 {
     return size != 0 && take(size, out, mapped);
@@ -212,10 +226,11 @@ std::vector<std::string> CardMemory::summary() const
         static_cast<unsigned long long>(lots_failed_));
     out.emplace_back(text);
     std::snprintf(text, sizeof(text),
-        "tarjeta, memoria del juego copiada de paso: %llu veces (%llu KiB): %llu por no estar en un lote, %llu por no ir seguida en "
-        "el lote, %llu por lote sin abrir; ilegible %llu veces; búferes de paso, %llu MiB",
+        "tarjeta, memoria del juego copiada de paso: %llu veces (%llu KiB): %llu constantes mal alineadas para PC, %llu por no "
+        "estar en un lote, %llu por no ir seguida en el lote, %llu por lote sin abrir; ilegible %llu veces; búferes de paso, %llu MiB",
         static_cast<unsigned long long>(views_copied_), static_cast<unsigned long long>(bytes_copied_ >> 10),
-        static_cast<unsigned long long>(copied_no_lot_), static_cast<unsigned long long>(copied_split_),
+        static_cast<unsigned long long>(copied_unaligned_), static_cast<unsigned long long>(copied_no_lot_),
+        static_cast<unsigned long long>(copied_split_),
         static_cast<unsigned long long>(copied_not_openable_), static_cast<unsigned long long>(views_unreadable_),
         static_cast<unsigned long long>(block_bytes_ >> 20));
     out.emplace_back(text);

@@ -720,6 +720,11 @@ bool resource_describe(This resource, ResourceDescription& out)
     return true;
 }
 
+std::uint64_t resource_address(This resource)
+{
+    return resource != nullptr ? resource_of(resource).address : 0;
+}
+
 bool resource_bytes(This resource, std::uint8_t*& data, std::uint64_t& size)
 {
     if (resource == nullptr) {

@@ -52,6 +52,10 @@ public:
 
     // Los bytes [address, address + size) del juego. Falso si no son legibles.
     bool view(std::uint64_t address, std::uint64_t size, Place& out);
+    // Lo mismo, pero siempre por copia: para lo que Direct3D de PC no admite en su
+    // sitio (las constantes tienen que empezar en un múltiplo de 256 y el juego, que
+    // viene de una consola sin esa regla, las pone donde quiere).
+    bool copy(std::uint64_t address, std::uint64_t size, Place& out);
     // Sitio pasajero para bytes nuestros (tablas auxiliares, constantes compuestas).
     bool scratch(std::uint64_t size, Place& out, void*& mapped);
     // La tarjeta ha terminado todo lo enviado: las copias pasajeras se pueden reutilizar.
@@ -95,6 +99,7 @@ private:
     std::uint64_t copied_no_lot_ = 0;      // la dirección no está en ningún lote
     std::uint64_t copied_not_openable_ = 0; // el lote no se pudo abrir
     std::uint64_t copied_split_ = 0;        // en el lote, pero no va seguido
+    std::uint64_t copied_unaligned_ = 0;    // legible en su sitio, pero mal alineada para PC
     std::uint64_t block_bytes_ = 0;
 };
 

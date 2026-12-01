@@ -82,6 +82,7 @@ HRESULT WINAPI signal(This, This fence, std::uint64_t value)
     if (fence == nullptr) {
         return E_INVALIDARG;
     }
+    host::finish(); // la tarjeta termina de verdad lo enviado antes de darlo por hecho
     fence_set(fence, value);
     return S_OK;
 }
@@ -92,6 +93,7 @@ HRESULT WINAPI signal_x(This, This fence, std::uint64_t value, const void*, cons
     if (fence == nullptr) {
         return E_INVALIDARG;
     }
+    host::finish(); // la tarjeta termina de verdad lo enviado antes de darlo por hecho
     fence_set(fence, value);
     return S_OK;
 }
@@ -149,14 +151,29 @@ struct PresentPlane {
     const This* resources;
 };
 
-// Se enseña el primer recurso del primer plano.
+// Cada plano ocupa 72 bytes en la presentación de la consola; el principio es el de
+// arriba. Lee el primer recurso del plano `index`; nulo si no lo hay o no se deja leer.
+This plane_resource(const PresentPlane* parameters, std::uint32_t index)
+{
+    __try {
+        const PresentPlane* plane =
+            reinterpret_cast<const PresentPlane*>(reinterpret_cast<const std::uint8_t*>(parameters) + std::size_t{index} * 72);
+        return plane->count != 0 && plane->resources != nullptr ? plane->resources[0] : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+// Se enseña el primer plano (la escena) y, mezclado encima, el segundo (la interfaz).
 HRESULT WINAPI present(This, std::uint32_t planes, const PresentPlane* parameters, const void*)
 {
     tally(Kind::queue, 30);
     counters().frames_presented.fetch_add(1, std::memory_order_relaxed);
-    if (host::active() && planes != 0 && parameters != nullptr && parameters->count != 0 &&
-        parameters->resources != nullptr) {
-        host::present(parameters->resources[0]);
+    if (host::active() && planes != 0 && parameters != nullptr) {
+        const This scene = plane_resource(parameters, 0);
+        if (scene != nullptr) {
+            host::present(scene, planes > 1 ? plane_resource(parameters, 1) : nullptr);
+        }
     }
     return S_OK;
 }

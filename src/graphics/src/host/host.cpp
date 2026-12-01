@@ -12,87 +12,13 @@
 
 #include "../resource.h"
 #include "../resource_types.h"
-#include "pipelines.h"
+#include "state.h"
 
 namespace lt::graphics::host {
 
-namespace {
-
 using Microsoft::WRL::ComPtr;
 
-// La pareja en la tarjeta de una textura del juego.
-struct Texture {
-    ComPtr<ID3D12Resource> resource;
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    std::uint32_t width = 0;
-    std::uint32_t height = 0;
-    std::uint32_t samples = 1;
-    std::uint64_t bytes = 0;
-    bool target = false;
-    bool cleared = false;
-    float last_clear[4] = {};
-};
-
-constexpr std::uint32_t sample_points = 5;
-constexpr std::uint32_t sample_stride = 512; // cada muestra, en su trozo alineado del búfer de lectura
-constexpr std::uint64_t sample_every = 32;   // cada cuántos fotogramas se mira qué se presentó
-
-struct State {
-    std::mutex mutex;
-    bool started = false;
-    std::string adapter;
-    std::string failure; // por qué dejó de funcionar, si dejó
-
-    ComPtr<IDXGIFactory4> factory;
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12CommandAllocator> allocator;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
-    std::uint64_t fence_value = 0;
-    HANDLE fence_event = nullptr;
-    ComPtr<ID3D12DescriptorHeap> view_heap; // una sola vista de destino, de usar y tirar
-    ComPtr<ID3D12Resource> readback;
-    bool pending = false; // hay órdenes en la lista sin enviar
-
-    std::map<This, Texture> textures;
-    // Las operaciones de dibujo que alguna lista ha puesto: creada, o por qué no.
-    struct Made {
-        HostPipeline pipeline;
-        bool usable = false;
-    };
-    std::map<const PipelineDescription*, Made> pipelines;
-    std::uint64_t pipelines_made = 0;
-    std::uint64_t pipelines_mesh = 0;
-    std::uint64_t pipelines_compute = 0;
-    std::uint64_t pipelines_rectangles = 0;
-    std::uint64_t pipelines_failed = 0;
-    std::uint64_t pipeline_sets = 0;
-    double pipeline_ms = 0;
-    double pipeline_slowest_ms = 0;
-    std::map<std::string, std::uint64_t> pipeline_failures; // por motivo
-
-    ComPtr<IDXGISwapChain3> swap_chain;
-    HWND window = nullptr;
-    std::uint32_t shown_width = 0;
-    std::uint32_t shown_height = 0;
-    DXGI_FORMAT shown_format = DXGI_FORMAT_UNKNOWN;
-
-    // Cuentas para el informe.
-    std::uint64_t textures_made = 0;
-    std::uint64_t texture_bytes = 0;
-    std::uint64_t clears = 0;
-    std::uint64_t clears_skipped = 0;
-    std::uint64_t presents = 0;
-    std::uint64_t presents_shown = 0;
-    std::uint64_t presents_no_window = 0;
-    std::uint64_t presents_not_shown = 0;
-    std::uint64_t submissions = 0;
-    bool sampled = false;
-    std::uint8_t samples[sample_points][4] = {};
-    std::uint64_t sampled_frame = 0;
-};
+inline namespace internal {
 
 State& state()
 {
@@ -109,8 +35,28 @@ std::string narrow(const wchar_t* text)
     return out;
 }
 
+void drain_messages(State& s)
+{
+    if (s.info == nullptr) {
+        return;
+    }
+    const UINT64 count = s.info->GetNumStoredMessages();
+    for (UINT64 index = 0; index < count; ++index) {
+        SIZE_T size = 0;
+        s.info->GetMessage(index, nullptr, &size);
+        std::vector<std::uint8_t> raw(size);
+        D3D12_MESSAGE* message = reinterpret_cast<D3D12_MESSAGE*>(raw.data());
+        if (size != 0 && SUCCEEDED(s.info->GetMessage(index, message, &size)) && message->Severity <= D3D12_MESSAGE_SEVERITY_WARNING &&
+            (s.messages.size() < 40 || s.messages.count(message->pDescription) != 0)) {
+            ++s.messages[message->pDescription];
+        }
+    }
+    s.info->ClearStoredMessages();
+}
+
 void fail(State& s, const char* what, HRESULT code)
 {
+    drain_messages(s);
     char text[160];
     std::snprintf(text, sizeof(text), "%s (código %#lx)", what, static_cast<unsigned long>(code));
     s.failure = text;
@@ -176,6 +122,7 @@ void flush(State& s)
     }
     ID3D12CommandList* lists[] = {s.list.Get()};
     s.queue->ExecuteCommandLists(1, lists);
+    drain_messages(s);
     ++s.fence_value;
     s.queue->Signal(s.fence.Get(), s.fence_value);
     if (s.fence->GetCompletedValue() < s.fence_value) {
@@ -193,6 +140,7 @@ void flush(State& s)
     }
     s.pending = false;
     ++s.submissions;
+    s.memory.finished();
 }
 
 void transition(State& s, ID3D12Resource* resource, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES wanted)
@@ -225,24 +173,29 @@ Texture* texture_for(State& s, This title)
     }
     constexpr std::uint32_t allow_render_target = 1;
     constexpr std::uint32_t allow_depth_stencil = 2;
-    if ((description.flags & allow_depth_stencil) != 0) {
-        return nullptr; // las de profundidad, cuando haya dibujos
-    }
+    const bool depth = (description.flags & allow_depth_stencil) != 0;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     desc.Width = description.width;
     desc.Height = description.height;
     desc.DepthOrArraySize = description.depth_or_array_size == 0 ? 1 : description.depth_or_array_size;
     desc.MipLevels = description.mip_levels == 0 ? 1 : description.mip_levels;
-    desc.Format = static_cast<DXGI_FORMAT>(description.format);
+    const bool target = !depth && (description.flags & allow_render_target) != 0;
+    desc.Format = pc_format(description.format);
+    if (target) {
+        desc.Format = target_format(desc.Format);
+    }
     desc.SampleDesc.Count = description.sample_count == 0 ? 1 : description.sample_count;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    const bool target = (description.flags & allow_render_target) != 0;
-    desc.Flags = target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE;
+    desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                 : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                          : D3D12_RESOURCE_FLAG_NONE;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     Texture made;
-    made.state = target ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COMMON;
+    made.state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
+                 : target ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                          : D3D12_RESOURCE_STATE_COPY_DEST;
     const HRESULT result = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, made.state, nullptr,
         IID_PPV_ARGS(&made.resource));
     if (FAILED(result)) {
@@ -252,7 +205,10 @@ Texture* texture_for(State& s, This title)
     made.width = static_cast<std::uint32_t>(desc.Width);
     made.height = desc.Height;
     made.samples = desc.SampleDesc.Count;
+    made.depth_or_layers = desc.DepthOrArraySize;
+    made.mips = desc.MipLevels;
     made.target = target;
+    made.depth = depth;
     made.bytes = s.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     ++s.textures_made;
     s.texture_bytes += made.bytes;
@@ -309,7 +265,12 @@ HWND title_window()
 
 // La cadena de presentación tiene el tamaño de lo que se presenta; Windows la estira a
 // la ventana, así que no hace falta un sombreador nuestro para escalar.
-bool swap_chain_for(State& s, const Texture& source, DXGI_FORMAT format)
+struct Size {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+};
+
+bool swap_chain_for(State& s, const Size& source, DXGI_FORMAT format)
 {
     if (s.swap_chain != nullptr && s.shown_width == source.width && s.shown_height == source.height &&
         s.shown_format == format) {
@@ -395,7 +356,7 @@ bool samplable(const Texture& texture)
         shown(texture.format) != DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
-} // namespace
+} // namespace internal
 
 bool start(const Options& options, std::string& error)
 {
@@ -435,7 +396,21 @@ bool start(const Options& options, std::string& error)
     DXGI_ADAPTER_DESC1 desc{};
     adapter->GetDesc1(&desc);
     s.adapter = narrow(desc.Description);
+    wchar_t wanted[8] = {};
+    s.debug_asked = GetEnvironmentVariableW(L"LOWTIDE_D3D_DEBUG", wanted, 8) != 0 && wanted[0] == L'1';
+    wchar_t shots[16] = {};
+    s.shot_every = GetEnvironmentVariableW(L"LOWTIDE_SHOTS", shots, 16) != 0 ? static_cast<std::uint32_t>(_wtoi(shots)) : 0;
+    if (s.debug_asked) {
+        ComPtr<ID3D12Debug> debug;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+            debug->EnableDebugLayer();
+            s.debug_on = true;
+        }
+    }
     result = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device));
+    if (SUCCEEDED(result) && s.debug_on) {
+        s.device.As(&s.info);
+    }
     D3D12_COMMAND_QUEUE_DESC queue{};
     queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (SUCCEEDED(result)) {
@@ -484,6 +459,8 @@ bool start(const Options& options, std::string& error)
         return false;
     }
     s.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    s.memory.start(s.device.Get());
+    draw_start(s); // sin sus montones, los dibujos se cuentan y no se hacen
     s.started = true;
     g_active.store(true, std::memory_order_release);
     return true;
@@ -503,6 +480,11 @@ void stop()
     }
     s.textures.clear();
     s.pipelines.clear();
+    draw_stop(s);
+    compose_stop(s);
+    s.memory.stop();
+    s.info.Reset();
+    s.last_presented = nullptr;
     s.swap_chain.Reset();
     s.readback.Reset();
     s.view_heap.Reset();
@@ -525,9 +507,8 @@ bool active()
 
 // La operación de la tarjeta para una del juego: se crea la primera vez que una lista
 // enviada la pone. Nulo si no se pudo (el motivo queda contado).
-const HostPipeline* pipeline_for(State& s, const PipelineDescription* description)
+const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* description)
 {
-    ++s.pipeline_sets;
     const auto found = s.pipelines.find(description);
     if (found != s.pipelines.end()) {
         return found->second.usable ? &found->second.pipeline : nullptr;
@@ -566,16 +547,273 @@ void replay(const Recording& recording)
     if (!active()) {
         return;
     }
-    for (const Op& op : recording) {
+    Binding binding;
+    for (const Op& op : recording.ops) {
+        if (!active()) {
+            return;
+        }
         switch (op.kind) {
         case OpKind::clear_colour:
             clear_colour(s, op);
             break;
         case OpKind::set_pipeline:
-            pipeline_for(s, op.pipeline);
+            ++s.pipeline_sets;
+            binding.pipeline = op.pipeline;
+            break;
+        default:
+            apply(s, binding, recording, op);
             break;
         }
     }
+}
+
+void finish()
+{
+    if (!active()) {
+        return;
+    }
+    State& s = state();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    if (active()) {
+        flush(s);
+    }
+}
+
+namespace {
+
+std::uint32_t crc32(std::uint32_t crc, const std::uint8_t* data, std::size_t size)
+{
+    static std::uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (std::uint32_t index = 0; index < 256; ++index) {
+            std::uint32_t value = index;
+            for (int bit = 0; bit < 8; ++bit) {
+                value = (value & 1) != 0 ? 0xEDB88320u ^ (value >> 1) : value >> 1;
+            }
+            table[index] = value;
+        }
+        ready = true;
+    }
+    crc = ~crc;
+    for (std::size_t index = 0; index < size; ++index) {
+        crc = table[(crc ^ data[index]) & 0xff] ^ (crc >> 8);
+    }
+    return ~crc;
+}
+
+void put_be(std::vector<std::uint8_t>& out, std::uint32_t value)
+{
+    out.push_back(static_cast<std::uint8_t>(value >> 24));
+    out.push_back(static_cast<std::uint8_t>(value >> 16));
+    out.push_back(static_cast<std::uint8_t>(value >> 8));
+    out.push_back(static_cast<std::uint8_t>(value));
+}
+
+void put_chunk(std::vector<std::uint8_t>& out, const char* name, const std::vector<std::uint8_t>& body)
+{
+    put_be(out, static_cast<std::uint32_t>(body.size()));
+    const std::size_t start = out.size();
+    out.insert(out.end(), name, name + 4);
+    out.insert(out.end(), body.begin(), body.end());
+    put_be(out, crc32(0, out.data() + start, out.size() - start));
+}
+
+// Un PNG sin comprimir (bloques «guardados»): no hace falta ninguna biblioteca.
+bool write_png(const wchar_t* path, std::uint32_t width, std::uint32_t height, const std::vector<std::uint8_t>& rgba)
+{
+    std::vector<std::uint8_t> raw;
+    raw.reserve((std::size_t{width} * 4 + 1) * height);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgba.begin() + std::size_t{y} * width * 4, rgba.begin() + (std::size_t{y} + 1) * width * 4);
+    }
+    std::vector<std::uint8_t> packed = {0x78, 0x01};
+    std::uint32_t a = 1;
+    std::uint32_t b = 0;
+    for (const std::uint8_t byte : raw) {
+        a = (a + byte) % 65521;
+        b = (b + a) % 65521;
+    }
+    for (std::size_t at = 0; at < raw.size(); at += 65535) {
+        const std::size_t piece = raw.size() - at < 65535 ? raw.size() - at : 65535;
+        packed.push_back(at + piece == raw.size() ? 1 : 0);
+        packed.push_back(static_cast<std::uint8_t>(piece));
+        packed.push_back(static_cast<std::uint8_t>(piece >> 8));
+        packed.push_back(static_cast<std::uint8_t>(~piece));
+        packed.push_back(static_cast<std::uint8_t>(~piece >> 8));
+        packed.insert(packed.end(), raw.begin() + static_cast<std::ptrdiff_t>(at), raw.begin() + static_cast<std::ptrdiff_t>(at + piece));
+    }
+    put_be(packed, b << 16 | a);
+    std::vector<std::uint8_t> file = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    std::vector<std::uint8_t> header;
+    put_be(header, width);
+    put_be(header, height);
+    header.insert(header.end(), {8, 6, 0, 0, 0});
+    put_chunk(file, "IHDR", header);
+    put_chunk(file, "IDAT", packed);
+    put_chunk(file, "IEND", {});
+    const HANDLE handle = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL done = WriteFile(handle, file.data(), static_cast<DWORD>(file.size()), &written, nullptr);
+    CloseHandle(handle);
+    return done != FALSE && written == file.size();
+}
+
+} // namespace
+
+namespace {
+
+float half_to_float(std::uint16_t half)
+{
+    const std::uint32_t exponent = (half >> 10) & 31;
+    const std::uint32_t mantissa = half & 1023;
+    float value = 0;
+    if (exponent == 0) {
+        value = static_cast<float>(mantissa) / 1024.0f / 16384.0f;
+    } else if (exponent == 31) {
+        value = 65504.0f;
+    } else {
+        float scale = 1.0f;
+        for (std::uint32_t step = 15; step < exponent; ++step) {
+            scale *= 2.0f;
+        }
+        for (std::uint32_t step = exponent; step < 15; ++step) {
+            scale *= 0.5f;
+        }
+        value = (1.0f + static_cast<float>(mantissa) / 1024.0f) * scale;
+    }
+    return (half & 0x8000) != 0 ? -value : value;
+}
+
+std::uint8_t to_byte(float value)
+{
+    return value <= 0 ? 0 : value >= 1 ? 255 : static_cast<std::uint8_t>(value * 255.0f + 0.5f);
+}
+
+// Guarda el primer nivel de una textura de la tarjeta en un PNG, a la mitad si es
+// grande y sin transparencia: lo que cuenta es verla.
+bool save_texture(State& s, Texture& texture, const std::wstring& path, std::uint32_t widest = 1280)
+{
+    const DXGI_FORMAT format = shown(texture.format);
+    if (texture.samples != 1 || texture.depth || format == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+    const std::uint32_t pixel_bytes = format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+    const std::uint32_t row_pitch = (texture.width * pixel_bytes + 255) & ~255u;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = std::uint64_t{row_pitch} * texture.height;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> readback;
+    if (FAILED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&readback)))) {
+        return false;
+    }
+    transition(s, texture.resource.Get(), texture.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource = texture.resource.Get();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION to{};
+    to.pResource = readback.Get();
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint.Footprint.Format = typed(texture.format);
+    to.PlacedFootprint.Footprint.Width = texture.width;
+    to.PlacedFootprint.Footprint.Height = texture.height;
+    to.PlacedFootprint.Footprint.Depth = 1;
+    to.PlacedFootprint.Footprint.RowPitch = row_pitch;
+    s.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    s.pending = true;
+    flush(s);
+    std::uint8_t* data = nullptr;
+    if (!active() || FAILED(readback->Map(0, nullptr, reinterpret_cast<void**>(&data)))) {
+        return false;
+    }
+    const std::uint32_t step = (texture.width + widest - 1) / widest;
+    const std::uint32_t width = texture.width / step;
+    const std::uint32_t height = texture.height / step;
+    std::vector<std::uint8_t> rgba(std::size_t{width} * height * 4);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const std::uint8_t* pixel = data + std::size_t{y} * step * row_pitch + std::size_t{x} * step * pixel_bytes;
+            std::uint8_t* out = rgba.data() + (std::size_t{y} * width + x) * 4;
+            if (format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                std::uint16_t halves[4];
+                std::memcpy(halves, pixel, sizeof(halves));
+                out[0] = to_byte(half_to_float(halves[0]));
+                out[1] = to_byte(half_to_float(halves[1]));
+                out[2] = to_byte(half_to_float(halves[2]));
+            } else if (format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                std::uint32_t packed = 0;
+                std::memcpy(&packed, pixel, 4);
+                out[0] = static_cast<std::uint8_t>((packed & 1023) >> 2);
+                out[1] = static_cast<std::uint8_t>(((packed >> 10) & 1023) >> 2);
+                out[2] = static_cast<std::uint8_t>(((packed >> 20) & 1023) >> 2);
+            } else {
+                out[0] = format == DXGI_FORMAT_B8G8R8A8_UNORM ? pixel[2] : pixel[0];
+                out[1] = pixel[1];
+                out[2] = format == DXGI_FORMAT_B8G8R8A8_UNORM ? pixel[0] : pixel[2];
+            }
+            out[3] = 255;
+        }
+    }
+    readback->Unmap(0, nullptr);
+    return write_png(path.c_str(), width, height, rgba);
+}
+
+} // namespace
+
+// Guarda lo último presentado y, a su lado, las demás texturas que la tarjeta tiene
+// (`nombre-N.png`): para ver en cuál de ellas está o falta la imagen.
+bool save_presented(const wchar_t* path)
+{
+    if (!active()) {
+        return false;
+    }
+    State& s = state();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    const auto found = s.textures.find(s.last_presented);
+    if (!active() || found == s.textures.end()) {
+        return false;
+    }
+    const std::wstring name(path);
+    const std::size_t dot = name.rfind(L'.');
+    const std::wstring stem = dot == std::wstring::npos ? name : name.substr(0, dot);
+    unsigned number = 0;
+    for (auto& [title, texture] : s.textures) {
+        if (title != s.last_presented && number < 16 && active()) {
+            ++number;
+            save_texture(s, texture, stem + L"-" + std::to_wstring(number) + L".png");
+        }
+    }
+    // Y lo que quedó en la ventana tras mezclar los planos: el búfer recién enseñado.
+    if (s.swap_chain != nullptr && active()) {
+        DXGI_SWAP_CHAIN_DESC1 chain{};
+        s.swap_chain->GetDesc1(&chain);
+        const UINT shown_index = (s.swap_chain->GetCurrentBackBufferIndex() + chain.BufferCount - 1) % chain.BufferCount;
+        Texture window;
+        if (SUCCEEDED(s.swap_chain->GetBuffer(shown_index, IID_PPV_ARGS(&window.resource)))) {
+            window.format = s.shown_format;
+            window.width = s.shown_width;
+            window.height = s.shown_height;
+            window.state = D3D12_RESOURCE_STATE_PRESENT;
+            save_texture(s, window, stem + L"-ventana.png");
+            if (active()) {
+                transition(s, window.resource.Get(), window.state, D3D12_RESOURCE_STATE_PRESENT);
+                flush(s);
+            }
+        }
+    }
+    return active() && save_texture(s, found->second, name);
 }
 
 void forget_pipeline(const PipelineDescription* description)
@@ -593,7 +831,7 @@ void forget_pipeline(const PipelineDescription* description)
     s.pipelines.erase(found);
 }
 
-void present(This source)
+void present(This source, This overlay_title)
 {
     if (!active()) {
         return;
@@ -604,6 +842,7 @@ void present(This source)
         return;
     }
     ++s.presents;
+    s.last_presented = source;
     Texture* texture = texture_for(s, source);
     const DXGI_FORMAT format = texture != nullptr ? shown(texture->format) : DXGI_FORMAT_UNKNOWN;
     if (texture == nullptr || texture->samples != 1 || format == DXGI_FORMAT_UNKNOWN) {
@@ -624,8 +863,25 @@ void present(This source)
             queue_sample(s, *texture, points[index][0], points[index][1], index);
         }
     }
-    const bool window = swap_chain_for(s, *texture, format);
-    if (window) {
+    // Con un plano de interfaz encima, la ventana toma el tamaño del mayor de los dos y
+    // se dibujan mezclados; con uno solo basta copiarlo.
+    Texture* overlay = overlay_title != nullptr ? texture_for(s, overlay_title) : nullptr;
+    if (overlay != nullptr && (overlay->samples != 1 || overlay->depth || shown(overlay->format) == DXGI_FORMAT_UNKNOWN)) {
+        overlay = nullptr;
+    }
+    Size size{texture->width, texture->height};
+    if (overlay != nullptr && overlay->width > size.width) {
+        size = Size{overlay->width, overlay->height};
+    }
+    const bool window = swap_chain_for(s, size, format);
+    if (window && overlay != nullptr) {
+        ComPtr<ID3D12Resource> back;
+        Texture* planes[2] = {texture, overlay};
+        if (SUCCEEDED(s.swap_chain->GetBuffer(s.swap_chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back))) &&
+            compose(s, back.Get(), format, size.width, size.height, planes, 2)) {
+            ++s.presents_composed;
+        }
+    } else if (window) {
         ComPtr<ID3D12Resource> back;
         if (SUCCEEDED(s.swap_chain->GetBuffer(s.swap_chain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&back)))) {
             transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -656,6 +912,26 @@ void present(This source)
             return;
         }
         ++s.presents_shown;
+        if (s.shot_every != 0 && s.presents % s.shot_every == 0) {
+            // Una captura de lo que acaba de salir en la ventana, a tamaño reducido.
+            DXGI_SWAP_CHAIN_DESC1 chain{};
+            s.swap_chain->GetDesc1(&chain);
+            const UINT shown_index = (s.swap_chain->GetCurrentBackBufferIndex() + chain.BufferCount - 1) % chain.BufferCount;
+            Texture shot;
+            if (SUCCEEDED(s.swap_chain->GetBuffer(shown_index, IID_PPV_ARGS(&shot.resource)))) {
+                shot.format = s.shown_format;
+                shot.width = s.shown_width;
+                shot.height = s.shown_height;
+                shot.state = D3D12_RESOURCE_STATE_PRESENT;
+                wchar_t name[48];
+                swprintf_s(name, L"ventana-%06llu.png", static_cast<unsigned long long>(s.presents));
+                save_texture(s, shot, name, 1280);
+                if (active()) {
+                    transition(s, shot.resource.Get(), shot.state, D3D12_RESOURCE_STATE_PRESENT);
+                    flush(s);
+                }
+            }
+        }
     }
     if (sample && read_samples(s, sample_points, s.samples)) {
         s.sampled = true;
@@ -710,6 +986,14 @@ std::vector<std::string> summary()
         return out;
     }
     out.push_back("tarjeta: " + s.adapter + (s.failure.empty() ? "" : "; DEJÓ DE FUNCIONAR: " + s.failure));
+    if (s.debug_asked) {
+        out.push_back(s.debug_on ? "tarjeta, capa de diagnóstico de Direct3D puesta: " + std::to_string(s.messages.size()) +
+                                       " mensajes distintos"
+                                 : "tarjeta, capa de diagnóstico pedida pero no instalada en este Windows");
+        for (const auto& [text, count] : s.messages) {
+            out.push_back("tarjeta, Direct3D dice (" + std::to_string(count) + "): " + text.substr(0, 600));
+        }
+    }
     out.push_back("tarjeta, texturas con pareja: " + std::to_string(s.textures.size()) + " vivas (" +
                   std::to_string(s.texture_bytes >> 20) + " MiB), " + std::to_string(s.textures_made) +
                   " creadas en total");
@@ -717,7 +1001,8 @@ std::vector<std::string> summary()
                   std::to_string(s.clears_skipped));
     out.push_back("tarjeta, fotogramas: " + std::to_string(s.presents) + " presentados por el juego, " +
                   std::to_string(s.presents_shown) + " enseñados en la ventana, " + std::to_string(s.presents_no_window) +
-                  " sin ventana, " + std::to_string(s.presents_not_shown) + " de un formato que no se enseña; " +
+                  " sin ventana, " + std::to_string(s.presents_not_shown) + " de un formato que no se enseña, " +
+                  std::to_string(s.presents_composed) + " con el plano de interfaz mezclado encima; " +
                   std::to_string(s.submissions) + " envíos a la tarjeta");
     if (s.pipeline_sets != 0) {
         char text[320];
@@ -735,6 +1020,12 @@ std::vector<std::string> summary()
                 out.push_back("tarjeta, operación no creada (" + std::to_string(count) + "): " + why);
             }
         }
+    }
+    for (std::string& line : draw_summary(s)) {
+        out.push_back(std::move(line));
+    }
+    for (std::string& line : s.memory.summary()) {
+        out.push_back(std::move(line));
     }
     if (s.swap_chain != nullptr) {
         out.push_back("tarjeta, lo presentado mide " + std::to_string(s.shown_width) + " x " +

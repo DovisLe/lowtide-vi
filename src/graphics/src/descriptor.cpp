@@ -10,6 +10,9 @@
 #include "descriptor.h"
 
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
 
 #include <malloc.h>
 
@@ -31,6 +34,12 @@ struct Placement {
     std::uint64_t size;
 };
 
+// Los montones vivos, por dónde empieza su memoria, y la descripción de cada vista
+// creada, por su número.
+std::mutex g_registry_mutex;
+std::map<std::uint64_t, host::HeapSpan> g_heaps;
+std::unordered_map<std::uint64_t, ViewDetail> g_details;
+
 struct Heap {
     Object object;
     HeapDescription description{};
@@ -39,6 +48,10 @@ struct Heap {
 
     ~Heap()
     {
+        {
+            const std::lock_guard<std::mutex> lock(g_registry_mutex);
+            g_heaps.erase(start);
+        }
         _aligned_free(memory);
     }
 };
@@ -97,13 +110,27 @@ std::atomic<std::uint64_t> g_views[static_cast<unsigned>(ViewKind::count)];
 std::atomic<std::uint64_t> g_targets{0};
 std::atomic<std::uint64_t> g_copied{0};
 
-void record_view(std::uint64_t handle, ViewKind kind, std::uint64_t subject, std::uint64_t extra)
+void record_view(std::uint64_t handle, ViewKind kind, std::uint64_t subject, std::uint64_t extra,
+    const void* description = nullptr, std::size_t description_bytes = 0, const void* placed_resource = nullptr)
 {
     g_views[static_cast<unsigned>(kind)].fetch_add(1, std::memory_order_relaxed);
     if (handle == 0) {
         return;
     }
     const std::uint64_t serial = g_serial.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (kind != ViewKind::constants) {
+        ViewDetail detail;
+        if (description != nullptr && description_bytes <= sizeof(detail.description)) {
+            detail.description_bytes = static_cast<std::uint32_t>(description_bytes);
+            std::memcpy(detail.description, description, description_bytes);
+        }
+        if (placed_resource != nullptr) {
+            detail.placed = true;
+            std::memcpy(detail.placed_resource, placed_resource, sizeof(detail.placed_resource));
+        }
+        const std::lock_guard<std::mutex> lock(g_registry_mutex);
+        g_details[serial] = detail;
+    }
     if (kind == ViewKind::sampler || kind == ViewKind::console_sampler) {
         const SamplerRecord record{view_tag, static_cast<std::uint32_t>(kind), serial};
         std::memcpy(reinterpret_cast<void*>(handle), &record, sizeof(record));
@@ -123,17 +150,21 @@ void WINAPI create_constants_view(This, const std::uint32_t* description, std::u
     record_view(handle, ViewKind::constants, address, description[2]);
 }
 
-void WINAPI create_shader_view(This, This resource, const void*, std::uint64_t handle)
+// Las descripciones de vistas de lectura y de escritura miden 40 bytes, como en PC.
+constexpr std::size_t view_description_bytes = 40;
+
+void WINAPI create_shader_view(This, This resource, const void* description, std::uint64_t handle)
 {
     tally(Kind::device, 18);
-    record_view(handle, ViewKind::shader, reinterpret_cast<std::uint64_t>(resource), 0);
+    record_view(handle, ViewKind::shader, reinterpret_cast<std::uint64_t>(resource), 0, description,
+        view_description_bytes);
 }
 
-void WINAPI create_unordered_view(This, This resource, This counter, const void*, std::uint64_t handle)
+void WINAPI create_unordered_view(This, This resource, This counter, const void* description, std::uint64_t handle)
 {
     tally(Kind::device, 19);
     record_view(handle, ViewKind::unordered, reinterpret_cast<std::uint64_t>(resource),
-        reinterpret_cast<std::uint64_t>(counter));
+        reinterpret_cast<std::uint64_t>(counter), description, view_description_bytes);
 }
 
 void record_target(This resource, const std::uint32_t* description, std::uint64_t handle, std::uint32_t tag)
@@ -165,7 +196,7 @@ void WINAPI create_sampler(This, const void* description, std::uint64_t handle)
 {
     tally(Kind::device, 22);
     if (description != nullptr) {
-        record_view(handle, ViewKind::sampler, 0, 0);
+        record_view(handle, ViewKind::sampler, 0, 0, description, 52); // trece palabras, como en PC
     }
 }
 
@@ -173,7 +204,7 @@ void WINAPI create_sampler_x(This, const void* description, std::uint64_t handle
 {
     tally(Kind::device, 61);
     if (description != nullptr) {
-        record_view(handle, ViewKind::console_sampler, 0, 0);
+        record_view(handle, ViewKind::console_sampler, 0, 0, description, 108); // veintisiete palabras
     }
 }
 
@@ -186,7 +217,7 @@ void record_placed(const void* resource, const void* description, std::uint64_t 
     }
     std::uint64_t address = 0;
     std::memcpy(&address, static_cast<const std::uint8_t*>(description) + 0x28, sizeof(address));
-    record_view(handle, kind, address, 0);
+    record_view(handle, kind, address, 0, description, 0x30, resource);
 }
 
 void WINAPI create_placed_shader_view(This, const void* resource, const void* description, std::uint64_t handle)
@@ -319,10 +350,101 @@ HRESULT WINAPI create_heap(This, const HeapDescription* description, const Guid*
         std::memset(heap->memory, 0, static_cast<std::size_t>(size));
         heap->start = reinterpret_cast<std::uint64_t>(heap->memory);
     }
+    {
+        const std::lock_guard<std::mutex> lock(g_registry_mutex);
+        g_heaps[heap->start] = host::HeapSpan{heap->start, size, description->kind, description->count};
+    }
     return hand_out(Kind::descriptor_heap, heap, asked, out);
 }
 
+// Lee memoria del juego que puede no estar: falso si salta una excepción.
+bool read_guarded(void* to, std::uint64_t from, std::size_t size)
+{
+    __try {
+        std::memcpy(to, reinterpret_cast<const void*>(from), size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
+
+bool depth_of(std::uint64_t handle, This& resource, std::uint32_t& view_format)
+{
+    TargetRecord record;
+    if (handle == 0 || !read_guarded(&record, handle, sizeof(record)) || record.tag != depth_tag || record.resource == nullptr) {
+        return false;
+    }
+    resource = record.resource;
+    view_format = record.described != 0 ? record.description[0] : 0;
+    return true;
+}
+
+bool read_view(std::uint64_t slot_address, ViewSlot& out)
+{
+    ViewRecord record;
+    if (slot_address == 0 || !read_guarded(&record, slot_address, sizeof(record)) || record.tag != view_tag ||
+        record.kind < view_kind::constants || record.kind > view_kind::placed_unordered) {
+        return false;
+    }
+    out.kind = record.kind;
+    out.subject = record.subject;
+    out.extra = record.extra;
+    out.serial = record.serial;
+    return true;
+}
+
+bool read_sampler(std::uint64_t slot_address, std::uint64_t& serial, bool& console)
+{
+    SamplerRecord record;
+    if (slot_address == 0 || !read_guarded(&record, slot_address, sizeof(record)) || record.tag != view_tag ||
+        (record.kind != static_cast<std::uint32_t>(ViewKind::sampler) &&
+            record.kind != static_cast<std::uint32_t>(ViewKind::console_sampler))) {
+        return false;
+    }
+    serial = record.serial;
+    console = record.kind == static_cast<std::uint32_t>(ViewKind::console_sampler);
+    return true;
+}
+
+bool view_detail(std::uint64_t serial, ViewDetail& out)
+{
+    const std::lock_guard<std::mutex> lock(g_registry_mutex);
+    const auto found = g_details.find(serial);
+    if (found == g_details.end()) {
+        return false;
+    }
+    out = found->second;
+    return true;
+}
+
+bool heap_containing(std::uint64_t address, host::HeapSpan& out)
+{
+    const std::lock_guard<std::mutex> lock(g_registry_mutex);
+    auto next = g_heaps.upper_bound(address);
+    if (next == g_heaps.begin()) {
+        return false;
+    }
+    --next;
+    if (address >= next->second.start + next->second.bytes) {
+        return false;
+    }
+    out = next->second;
+    return true;
+}
+
+bool heap_span(This heap, host::HeapSpan& out)
+{
+    if (heap == nullptr || reinterpret_cast<const Object*>(heap)->table != heap_table().data()) {
+        return false;
+    }
+    const Heap& found = *reinterpret_cast<const Heap*>(heap);
+    out = host::HeapSpan{found.start, std::uint64_t{increment_of(found.description.kind)} *
+                                           (found.description.count == 0 ? 1 : found.description.count),
+        found.description.kind, found.description.count};
+    return true;
+}
 
 bool target_of(std::uint64_t handle, This& resource, std::uint32_t& view_format)
 {

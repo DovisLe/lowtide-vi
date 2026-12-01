@@ -38,6 +38,22 @@ struct HostOptions {
 };
 bool start_host(const HostOptions& options, std::string& error);
 void stop_host();
+// Dónde cae una dirección del juego dentro de un lote de páginas de su memoria. Con
+// esto la tarjeta abre el lote entero y lee los búferes del juego en su sitio, sin
+// copiarlos. Lo contesta quien reparte la memoria del juego (la capa de consola).
+struct GameMemoryPlace {
+    std::uint64_t lot = 0;       // el lote, por un número que no se repite
+    void* section = nullptr;     // su objeto de sección de Windows
+    std::uint64_t lot_bytes = 0;
+    std::uint64_t offset = 0;    // dónde cae la dirección dentro del lote
+    std::uint64_t run = 0;       // bytes seguidos desde ahí en el orden del lote
+    bool openable = false;       // el lote tiene su memoria comprometida
+};
+using MemoryLocator = bool (*)(std::uint64_t address, GameMemoryPlace& out);
+void set_memory_locator(MemoryLocator locator);
+
+// Guarda en un PNG lo último que el juego presentó en la tarjeta. Falso si no hay nada.
+bool save_frame(const std::filesystem::path& file);
 
 // Los sombreadores ya traducidos para la tarjeta: una caché en disco que el usuario llenó
 // antes con el traductor de la capa de referencia. El fichero que la describe es local

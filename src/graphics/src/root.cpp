@@ -8,7 +8,13 @@
 #include "root.h"
 
 #include <cstring>
+#include <memory>
 #include <vector>
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include "host/title_root.h"
 
 namespace lt::graphics {
 
@@ -86,7 +92,63 @@ template <Kind kind>
 struct Kept {
     Object object;
     std::vector<std::uint8_t> data; // lo que describía al objeto, para más adelante
+    std::unique_ptr<host::TitleRoot> root; // en las firmas de raíz, sus parámetros
 };
+
+// Lee con Windows el paquete de una firma de raíz (el paquete es el de Windows).
+std::unique_ptr<host::TitleRoot> read_root(const void* blob, std::size_t size)
+{
+    Microsoft::WRL::ComPtr<ID3D12RootSignatureDeserializer> reader;
+    if (FAILED(D3D12CreateRootSignatureDeserializer(blob, size, IID_PPV_ARGS(&reader)))) {
+        return nullptr;
+    }
+    const D3D12_ROOT_SIGNATURE_DESC* description = reader->GetRootSignatureDesc();
+    if (description == nullptr) {
+        return nullptr;
+    }
+    auto out = std::make_unique<host::TitleRoot>();
+    for (UINT index = 0; index < description->NumParameters; ++index) {
+        const D3D12_ROOT_PARAMETER& from = description->pParameters[index];
+        host::TitleRootParameter parameter;
+        switch (from.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+            parameter.kind = host::RootKind::table;
+            std::uint32_t next = 0; // donde seguiría un tramo «a continuación»
+            for (UINT range = 0; range < from.DescriptorTable.NumDescriptorRanges; ++range) {
+                const D3D12_DESCRIPTOR_RANGE& one = from.DescriptorTable.pDescriptorRanges[range];
+                parameter.samplers = parameter.samplers || one.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+                const std::uint32_t start =
+                    one.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
+                        ? next
+                        : one.OffsetInDescriptorsFromTableStart;
+                if (one.NumDescriptors == ~0u) {
+                    parameter.unbounded = true;
+                    next = start;
+                    continue;
+                }
+                next = start + one.NumDescriptors;
+                parameter.descriptors = next > parameter.descriptors ? next : parameter.descriptors;
+            }
+            break;
+        }
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+            parameter.kind = host::RootKind::constants;
+            parameter.dwords = from.Constants.Num32BitValues;
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+            parameter.kind = host::RootKind::constants_view;
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+            parameter.kind = host::RootKind::shader_view;
+            break;
+        default:
+            parameter.kind = host::RootKind::unordered_view;
+            break;
+        }
+        out->parameters.push_back(parameter);
+    }
+    return out;
+}
 
 template <Kind kind>
 const Table& kept_table()
@@ -120,7 +182,11 @@ HRESULT WINAPI root_create(This, std::uint32_t, const void* blob, std::size_t si
     if (blob == nullptr || size == 0) {
         return E_INVALIDARG;
     }
-    return make_kept<Kind::root_signature>(blob, size, asked, out);
+    const HRESULT result = make_kept<Kind::root_signature>(blob, size, asked, out);
+    if (SUCCEEDED(result) && out != nullptr && *out != nullptr) {
+        reinterpret_cast<Kept<Kind::root_signature>*>(*out)->root = read_root(blob, size);
+    }
+    return result;
 }
 
 // (tipo, cuántas, nodos)
@@ -145,6 +211,14 @@ HRESULT WINAPI command_signature_create(This, const void* description, This, con
 }
 
 } // namespace
+
+const host::TitleRoot* title_root_of(This root)
+{
+    if (root == nullptr || reinterpret_cast<const Object*>(root)->table != kept_table<Kind::root_signature>().data()) {
+        return nullptr;
+    }
+    return reinterpret_cast<const Kept<Kind::root_signature>*>(root)->root.get();
+}
 
 void fill_root_methods(Table& device)
 {

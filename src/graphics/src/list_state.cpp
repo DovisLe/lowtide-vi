@@ -9,7 +9,9 @@
 
 #include <cstring>
 
+#include "descriptor.h"
 #include "lt/graphics/capture.h"
+#include "root.h"
 
 namespace lt::graphics {
 
@@ -32,76 +34,164 @@ std::uint64_t bits(float value)
     return out;
 }
 
+// Lo mismo para la tarjeta, si la hay: la orden queda en la grabación de la lista.
+void note(This self, host::OpKind kind, std::uint32_t a = 0, std::uint64_t b = 0, std::uint64_t c = 0,
+    const void* payload = nullptr, std::size_t bytes = 0)
+{
+    if (!host::active()) {
+        return;
+    }
+    host::Op op;
+    op.kind = kind;
+    op.a = a;
+    op.b = b;
+    op.c = c;
+    list_record(self, op, payload, bytes);
+}
+
 // Un valor de 32 bits: topología, referencia de plantilla, valores de la consola.
 template <unsigned Position, unsigned Slot>
-void WINAPI one_u32(This, std::uint32_t value)
+void WINAPI one_u32(This self, std::uint32_t value)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {value});
+    if constexpr (Position == 20) {
+        note(self, host::OpKind::topology, value);
+    } else if constexpr (Position == 24) {
+        note(self, host::OpKind::stencil_ref, value);
+    }
 }
 
 // Un valor de 64 bits o un objeto: operación de dibujo, firma raíz, valores de la consola.
 template <unsigned Position, unsigned Slot>
-void WINAPI one_u64(This, std::uint64_t value)
+void WINAPI one_u64(This self, std::uint64_t value)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {value});
+    if constexpr (Position == 33 || Position == 34) {
+        if (!host::active()) {
+            return;
+        }
+        host::Op op;
+        op.kind = Position == 33 ? host::OpKind::compute_root : host::OpKind::graphics_root;
+        op.root = title_root_of(reinterpret_cast<This>(value));
+        list_record(self, op);
+    }
 }
 
 // Raíz y valor de 64 bits: tablas de recursos y búferes por raíz.
 template <unsigned Position, unsigned Slot>
-void WINAPI root_u64(This, std::uint32_t root, std::uint64_t value)
+void WINAPI root_u64(This self, std::uint32_t root, std::uint64_t value)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {root, value});
+    if constexpr (Position == 35 || Position == 36) {
+        note(self, Position == 35 ? host::OpKind::compute_table : host::OpKind::graphics_table, root, value);
+    } else if constexpr (Position >= 41 && Position <= 46) {
+        note(self, Position % 2 == 1 ? host::OpKind::compute_view : host::OpKind::graphics_view, root, value,
+            (Position - 41) / 2);
+    }
 }
 
 // Una constante de raíz suelta.
 template <unsigned Position, unsigned Slot>
-void WINAPI root_constant(This, std::uint32_t root, std::uint32_t value, std::uint32_t offset)
+void WINAPI root_constant(This self, std::uint32_t root, std::uint32_t value, std::uint32_t offset)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {root, value, offset});
+    note(self, Position == 37 ? host::OpKind::compute_constants : host::OpKind::graphics_constants, root, offset, 0, &value,
+        sizeof(value));
 }
 
 // Cuántos y dónde: visores (6 números) y rectángulos de recorte (4).
 template <unsigned Position, unsigned Slot, std::size_t Stride>
-void WINAPI counted(This, std::uint32_t count, const void* items)
+void WINAPI counted(This self, std::uint32_t count, const void* items)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {count, present(items)}, items, items != nullptr ? count * Stride : 0);
+    if (items != nullptr) {
+        note(self, Position == 21 ? host::OpKind::viewports : host::OpKind::scissors, count, 0, 0, items, count * Stride);
+    }
 }
 
 // Un bloque de 16 bytes: factor de mezcla, vista del búfer de índices.
 template <unsigned Position, unsigned Slot>
-void WINAPI block16(This, const void* block)
+void WINAPI block16(This self, const void* block)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {present(block)}, block, block != nullptr ? 16 : 0);
+    if (!host::active()) {
+        return;
+    }
+    host::Op op;
+    if constexpr (Position == 23) {
+        op.kind = host::OpKind::blend_factor;
+        if (block != nullptr) {
+            std::memcpy(op.colour, block, sizeof(op.colour));
+        } else {
+            op.colour[0] = op.colour[1] = op.colour[2] = op.colour[3] = 1.0f;
+        }
+    } else {
+        // (dirección, bytes, formato); sin vista, no hay búfer de índices.
+        op.kind = host::OpKind::index_buffer;
+        if (block != nullptr) {
+            std::uint32_t words[2];
+            std::memcpy(&op.b, block, 8);
+            std::memcpy(words, static_cast<const std::uint8_t*>(block) + 8, 8);
+            op.a = words[0];
+            op.c = words[1];
+        }
+    }
+    list_record(self, op);
 }
 
 template <unsigned Position, unsigned Slot>
-void WINAPI root_constants(This, std::uint32_t root, std::uint32_t count, const void* values, std::uint32_t offset)
+void WINAPI root_constants(This self, std::uint32_t root, std::uint32_t count, const void* values, std::uint32_t offset)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {root, count, present(values), offset}, values, values != nullptr ? count * 4 : 0);
+    if (values != nullptr) {
+        note(self, Position == 39 ? host::OpKind::compute_constants : host::OpKind::graphics_constants, root, offset, 0,
+            values, std::size_t{count} * 4);
+    }
 }
 
 template <unsigned Position, unsigned Slot>
-void WINAPI vertex_buffers(This, std::uint32_t start, std::uint32_t count, const void* views)
+void WINAPI vertex_buffers(This self, std::uint32_t start, std::uint32_t count, const void* views)
 {
     tally(Kind::list, Position);
     record(Slot, LT_CALLER, {start, count, present(views)}, views, views != nullptr ? count * 16 : 0);
+    // Sin vistas, esas ranuras se quedan sin búfer: `b` dice cuántas.
+    static_assert(sizeof(host::VertexView) == 16);
+    note(self, host::OpKind::vertex_buffers, start, count, 0, views, views != nullptr ? std::size_t{count} * 16 : 0);
 }
 
 // Destinos: las asas de color (una sola si van seguidas) y la de profundidad.
 template <unsigned Position, unsigned Slot>
-void WINAPI targets(This, std::uint32_t count, const std::uint64_t* colors, BOOL single, const std::uint64_t* depth)
+void WINAPI targets(This self, std::uint32_t count, const std::uint64_t* colors, BOOL single, const std::uint64_t* depth)
 {
     tally(Kind::list, Position);
     const std::size_t color_bytes = colors == nullptr ? 0 : (single != FALSE ? 1u : count) * 8u;
     record(Slot, LT_CALLER, {count, present(colors), static_cast<std::uint32_t>(single), present(depth)}, colors,
         color_bytes, depth, depth != nullptr ? 8 : 0);
+    if (!host::active()) {
+        return;
+    }
+    // Qué textura mira cada asa se resuelve ahora: el juego reutiliza esos huecos.
+    host::TargetRef refs[8];
+    const std::uint32_t used = colors == nullptr ? 0 : (count < 8 ? count : 8);
+    for (std::uint32_t index = 0; index < used; ++index) {
+        const std::uint64_t handle = single != FALSE ? colors[0] + std::uint64_t{128} * index : colors[index];
+        if (!target_of(handle, refs[index].resource, refs[index].view_format)) {
+            refs[index] = host::TargetRef{};
+        }
+    }
+    host::Op op;
+    op.kind = host::OpKind::targets;
+    if (depth == nullptr || !depth_of(*depth, op.resource, op.view_format)) {
+        op.resource = nullptr;
+    }
+    list_record(self, op, refs, used * sizeof(host::TargetRef));
 }
 
 // Dos números de coma flotante (límites de profundidad, deducido).

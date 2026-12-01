@@ -23,8 +23,12 @@ add_library(lt_graphics STATIC
     src/fence.cpp
     src/host/blake3.cpp
     src/host/blake3.h
+    src/host/compose.cpp
+    src/host/draw.cpp
     src/host/host.cpp
     src/host/host.h
+    src/host/state.h
+    src/host/title_root.h
     src/host/memory.cpp
     src/host/memory.h
     src/host/pipelines.cpp
@@ -54,7 +58,7 @@ add_library(lt_graphics STATIC
     src/root.h
     src/resource.cpp
     src/resource.h)
-target_link_libraries(lt_graphics PRIVATE synchronization d3d12 dxgi)
+target_link_libraries(lt_graphics PRIVATE synchronization d3d12 dxgi d3dcompiler)
 
 target_include_directories(lt_graphics PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(lt_graphics PUBLIC lt_loader)

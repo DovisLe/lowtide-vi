@@ -1,8 +1,12 @@
 #pragma once
 
+#include "host/host.h"
 #include "object.h"
 
 namespace lt::graphics {
+
+// Apunta en la grabación de la lista una orden para la tarjeta, con sus datos.
+void list_record(This list, const host::Op& op, const void* payload = nullptr, std::size_t bytes = 0);
 
 // Métodos del dispositivo: reserva de órdenes, y lista con la forma de PC y la de consola.
 HRESULT WINAPI allocator_create(This device, std::uint32_t kind, const Guid* asked, This* out);

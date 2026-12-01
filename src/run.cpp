@@ -231,6 +231,10 @@ void print_calls()
     for (const std::string& line : graphics::summary()) {
         std::printf("  lado gráfico, %s\n", line.c_str());
     }
+    // (El directorio de trabajo es ya la carpeta `run` de la carpeta local.)
+    if (graphics::save_frame("fotograma.png")) {
+        std::printf("  lado gráfico, último fotograma presentado guardado en fotograma.png (carpeta run de la local)\n");
+    }
     if (!methods.empty()) {
         std::printf("  lado gráfico: %zu métodos distintos atendidos\n", methods.size());
         for (const graphics::MethodCalls& method : methods) {
@@ -557,11 +561,26 @@ int command_run(const RunOptions& options)
         }
     }
     if (options.draw) {
+        // La tarjeta lee los búferes del juego en su sitio: la capa de consola le dice
+        // en qué lote de páginas cae cada dirección.
+        graphics::set_memory_locator([](std::uint64_t address, graphics::GameMemoryPlace& out) {
+            console::MemoryPlace place;
+            if (!console::memory_locate(address, place)) {
+                return false;
+            }
+            out.lot = place.lot;
+            out.section = place.section;
+            out.lot_bytes = place.lot_bytes;
+            out.offset = place.offset;
+            out.run = place.run;
+            out.openable = place.openable;
+            return true;
+        });
         if (!graphics::start_host(graphics::HostOptions{}, error)) {
             std::fprintf(stderr, "lowtide: tarjeta: %s\n", error.c_str());
             return exit_failed;
         }
-        std::printf("tarjeta: lo que el juego borra y presenta va a su ventana; los dibujos, todavía no\n");
+        std::printf("tarjeta: lo que el juego borra y presenta va a su ventana, y sus dibujos también\n");
     }
     if (std::string why; graphics::use_shader_cache(title->folder() / "shaders.tsv", why)) {
         std::printf("sombreadores: se buscan ya traducidos en la caché que describe shaders.tsv\n");
