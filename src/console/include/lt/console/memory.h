@@ -67,6 +67,7 @@ struct MemoryTotals {
     std::uint64_t physical_used_bytes = 0; // de ellas, las que ha llegado a mostrar
     std::uint64_t view_bytes = 0;          // direcciones que muestran páginas físicas
     std::uint64_t calls = 0;               // llamadas a funciones de memoria de consola
+    std::uint64_t backed_bytes = 0;        // de lo reservado, lo que es un lote que la tarjeta puede abrir
 
     // Lo que se le dice al juego que usa.
     std::uint64_t title_used() const { return committed_bytes + heap_bytes + physical_used_bytes; }

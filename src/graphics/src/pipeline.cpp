@@ -159,6 +159,7 @@ const host::ShaderSource* intern(std::span<const std::uint8_t> code)
     }
     Known known;
     known.source.name = name;
+    known.source.left_out = host::ray_tracing_only(code);
     const host::ShaderStore* store = host::store();
     known.translation = store != nullptr ? store->has(code) : -1;
     if (known.translation >= 0) {
@@ -218,7 +219,7 @@ struct Program {
 std::filesystem::path g_precompiled;
 std::once_flag g_index_once;
 std::map<Head, std::vector<Program>> g_index;
-std::map<std::string, const host::ShaderSource*> g_containers; // por nombre; nulo si falta o está dañado
+std::map<std::string, host::ShaderSource> g_containers; // los sombreadores de la carpeta, por nombre
 std::map<std::string, std::uint64_t> g_precompiled_refused;    // por motivo
 std::atomic<std::uint64_t> g_precompiled_graphics{0};
 std::atomic<std::uint64_t> g_precompiled_compute{0};
@@ -299,26 +300,21 @@ const Program* program_at(std::uint64_t address, std::uint64_t size, std::initia
     return &found->second.front();
 }
 
-// El sombreador de nombre `name` de la carpeta de precompilados, apuntado como los que
-// da el juego; nulo si falta o su contenido no es el que su nombre dice.
+// El sombreador de nombre `name` de la carpeta de precompilados. Aquí no se lee: el
+// juego pide decenas de miles de estas operaciones seguidas en su hilo principal, que
+// tiene que seguir dando señales de vida, y usa unos cientos. El fichero se lee al crear
+// la operación en la tarjeta.
 const host::ShaderSource* note_container(const std::string& name)
 {
-    {
-        const std::lock_guard<std::mutex> lock(g_mutex);
-        const auto found = g_containers.find(name);
-        if (found != g_containers.end()) {
-            return found->second;
-        }
-    }
-    const host::ShaderSource* source = nullptr;
-    std::ifstream file(g_precompiled / (name + ".cdxil"), std::ios::binary);
-    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    if (!bytes.empty() && host::hex(host::blake3(bytes)) == name) {
-        source = intern(bytes);
-    }
     const std::lock_guard<std::mutex> lock(g_mutex);
-    g_containers[name] = source;
-    return source;
+    const auto found = g_containers.find(name);
+    if (found != g_containers.end()) {
+        return &found->second;
+    }
+    host::ShaderSource& source = g_containers[name];
+    host::from_hex(name, source.name);
+    source.container = g_precompiled / (name + ".cdxil");
+    return &source;
 }
 
 HRESULT refuse(const char* why)
@@ -682,7 +678,7 @@ std::vector<std::string> pipeline_summary()
         out.push_back("operaciones precompiladas: " + std::to_string(value(g_precompiled_graphics)) + " de dibujo y " +
                       std::to_string(value(g_precompiled_compute)) + " de cálculo aceptadas, " +
                       std::to_string(value(g_refused)) + " rechazadas; programas en el índice: " +
-                      std::to_string(g_index.size()) + "; sombreadores leídos de la carpeta: " +
+                      std::to_string(g_index.size()) + "; sombreadores distintos que nombran: " +
                       std::to_string(g_containers.size()));
         if (value(g_derived) != 0) {
             out.push_back("operaciones derivadas de otra con estado cambiado: " + std::to_string(value(g_derived)) +

@@ -98,6 +98,21 @@ void test_virtual()
     }
     LT_CHECK(found);
     MemoryTotals totals = memory_totals();
+    // Las reservas grandes que nacen con su memoria son un lote que la tarjeta puede
+    // abrir: su dirección cae en él desde el principio y todo seguido. Las pequeñas y
+    // las que reciben la memoria después, no.
+    MemoryPlace where;
+    LT_CHECK(memory_locate(address_of(plain) + 4096, where));
+    LT_CHECK(where.openable && where.section != nullptr);
+    LT_CHECK_EQ(where.offset, std::uint64_t{4096});
+    LT_CHECK_EQ(where.run, std::uint64_t{(1 << 20) - 4096});
+    LT_CHECK(memory_locate(address_of(big), where));
+    LT_CHECK_EQ(where.lot_bytes, std::uint64_t{4 << 20});
+    LT_CHECK(!memory_locate(address_of(low), where));
+    LT_CHECK(!memory_locate(address_of(later), where));
+    LT_CHECK_EQ(static_cast<unsigned char*>(plain)[(1 << 20) - 1], 0x5Au);
+    LT_CHECK_EQ(totals.backed_bytes, std::uint64_t{(1 << 20) + (4 << 20)});
+    LT_CHECK_EQ(totals.view_bytes, std::uint64_t{0});
     LT_CHECK_EQ(totals.reserved_bytes, std::uint64_t{(1 << 20) + (1 << 16) * 3 + (4 << 20) + (1 << 20)});
     LT_CHECK_EQ(totals.committed_bytes, std::uint64_t{(1 << 20) + (1 << 16) * 2 + (4 << 20) + (1 << 16)});
 
@@ -106,6 +121,11 @@ void test_virtual()
     LT_CHECK_EQ(memory_regions().size(), std::size_t{5});
     totals = memory_totals();
     LT_CHECK_EQ(totals.committed_bytes, std::uint64_t{(1 << 16) * 2 + (4 << 20) + (1 << 16)});
+    LT_CHECK(!memory_locate(address_of(plain), where));
+    LT_CHECK_EQ(totals.backed_bytes, std::uint64_t{4 << 20});
+    // Quitarle la memoria a un trozo de un lote se contesta que sí y se queda como está.
+    LT_CHECK(release(static_cast<char*>(big) + (1 << 16), 1 << 16, MEM_DECOMMIT));
+    static_cast<char*>(big)[1 << 16] = 7;
 }
 
 void* WINAPI hook_allocate(std::size_t size, std::uint64_t)

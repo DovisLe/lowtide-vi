@@ -93,8 +93,8 @@ struct State {
     };
     // Las precompiladas, una por cada juego de destinos con que se usan.
     std::map<std::pair<const PipelineDescription*, BoundTargets>, std::shared_ptr<Made>> pipelines;
-    double pipeline_wait_left_ms = 0;         // lo que este fotograma puede esperar aún por las de dibujo
-    double pipeline_wait_compute_left_ms = 0; // y por las de cálculo
+    double pipeline_wait_left_ms = 0;        // lo que este fotograma puede esperar aún
+    double pipeline_wait_screen_left_ms = 0; // y por las de pases sobre la pantalla
     std::uint64_t pipelines_awaited = 0;
     double pipelines_awaited_ms = 0;
     std::uint64_t pipelines_made = 0;
@@ -219,8 +219,7 @@ Texture* texture_for(State& s, This title);
 // juego coloca él mismo en su memoria no tienen objeto: su clave es su dirección).
 Texture* texture_described(State& s, This key, const ResourceDescription& description);
 DXGI_FORMAT typed(DXGI_FORMAT format);
-const HostPipeline* pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound,
-    bool compute = false);
+const HostPipeline* pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound);
 
 // draw.cpp
 bool draw_start(State& s);

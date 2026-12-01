@@ -111,6 +111,26 @@ CardMemory::Lot* CardMemory::lot_for(const Located& where)
     return &lot;
 }
 
+ID3D12Resource* CardMemory::later_buffer(Lot& lot, std::uint64_t start, bool writable)
+{
+    const auto found = lot.later.find({start, writable});
+    if (found != lot.later.end()) {
+        return found->second.Get();
+    }
+    Microsoft::WRL::ComPtr<ID3D12Resource>& buffer = lot.later[{start, writable}];
+    const std::uint64_t whole = lot.heap->GetDesc().SizeInBytes;
+    if (start >= whole) {
+        return nullptr;
+    }
+    const D3D12_RESOURCE_DESC description = buffer_description(whole - start,
+        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (FAILED(device_->CreatePlacedResource(lot.heap.Get(), start, &description,
+            writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&buffer)))) {
+        buffer.Reset();
+    }
+    return buffer.Get();
+}
+
 bool CardMemory::take(std::uint64_t size, Place& out, void*& mapped)
 {
     const std::uint64_t rounded = (size + align - 1) & ~(align - 1);
@@ -162,7 +182,7 @@ std::uint64_t CardMemory::in_use() const
     return used;
 }
 
-bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out, bool writable)
+bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out, bool writable, std::uint64_t multiple)
 {
     if (address == 0 || size == 0) {
         return false;
@@ -170,6 +190,38 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out, boo
     const Locator locator = g_locator.load(std::memory_order_acquire);
     Located where;
     const bool located = locator != nullptr && locator(address, where);
+    // Por elementos de `multiple` bytes: si desde el principio del lote no cuadra, se
+    // busca el búfer que empieza en el múltiplo de 64 KiB desde el que sí.
+    constexpr std::uint64_t step = 65536;
+    if (multiple > 1 && located && where.run >= size && where.offset % multiple != 0) {
+        std::uint64_t start = 0;
+        for (std::uint64_t at = step; at <= where.offset && at / step < multiple; at += step) {
+            if ((where.offset - at) % multiple == 0) {
+                start = at;
+                break;
+            }
+        }
+        Lot* lot = start != 0 ? lot_for(where) : nullptr;
+        ID3D12Resource* buffer = lot != nullptr ? later_buffer(*lot, start, writable) : nullptr;
+        if (buffer != nullptr) {
+            out.buffer = buffer;
+            out.offset = where.offset - start;
+            out.address = buffer->GetGPUVirtualAddress() + out.offset;
+            out.in_place = true;
+            ++(writable ? views_written_ : views_in_place_);
+            ++views_shifted_;
+            bytes_in_place_ += writable ? 0 : size;
+            return true;
+        }
+        if (writable) {
+            ++writes_refused_;
+            return false;
+        }
+        return copy(address, size, out, multiple);
+    }
+    if (multiple > 1 && !writable && !(located && where.run >= size)) {
+        return copy(address, size, out, multiple); // por copia, pero empezando en un elemento entero
+    }
     if (writable) {
         Lot* lot = located && where.run >= size ? lot_for(where) : nullptr;
         if (lot != nullptr && lot->writable == nullptr && !lot->writable_failed) {
@@ -295,6 +347,8 @@ std::vector<std::string> CardMemory::summary() const
         static_cast<unsigned long long>(block_bytes_ >> 20));
     out.emplace_back(text);
     out.push_back("tarjeta, copias de paso ahorradas por estar ya hechas en el mismo envío: " + std::to_string(copies_reused_));
+    out.push_back("tarjeta, memoria vista en su sitio por un búfer del lote que empieza más adelante: " +
+                  std::to_string(views_shifted_));
     // Dónde está lo que más se copia por no estar en un lote.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> worst; // (bytes, tramo)
     for (const auto& [stretch, counted] : outside_) {

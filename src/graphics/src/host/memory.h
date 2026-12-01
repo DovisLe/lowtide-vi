@@ -57,7 +57,12 @@ public:
     // no devolvería nada al juego), sobre un segundo búfer del mismo lote que está
     // siempre en estado de escritura: así un mismo cálculo lee de una parte del lote y
     // escribe en otra sin que un solo recurso tenga que estar en dos estados a la vez.
-    bool view(std::uint64_t address, std::uint64_t size, Place& out, bool writable = false);
+    // `multiple`: lo que mide un elemento de quien va a mirar. Direct3D solo deja mirar
+    // un búfer por elementos enteros desde su principio, y el principio del lote casi
+    // nunca cae a un número entero de elementos de la dirección pedida: entonces se
+    // mira por otro búfer colocado sobre el mismo lote que empieza más adelante, en el
+    // múltiplo de 64 KiB que sí cuadra. Si no lo hay, de lectura se copia.
+    bool view(std::uint64_t address, std::uint64_t size, Place& out, bool writable = false, std::uint64_t multiple = 1);
     // Bytes de búferes de paso repartidos desde la última vez que la tarjeta terminó.
     std::uint64_t in_use() const;
     // Lo mismo, pero siempre por copia: para lo que Direct3D de PC no admite en su
@@ -81,6 +86,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> writable; // el mismo lote, para escribir
         D3D12_GPU_VIRTUAL_ADDRESS writable_address = 0;
         bool writable_failed = false;
+        // Búferes sobre el mismo lote que empiezan más adelante: (dónde, si es de
+        // escritura) y el búfer; nulo si la tarjeta no lo dio.
+        std::map<std::pair<std::uint64_t, bool>, Microsoft::WRL::ComPtr<ID3D12Resource>> later;
         bool failed = false;
     };
     struct Block {
@@ -91,6 +99,8 @@ private:
     };
 
     Lot* lot_for(const Located& where);
+    // El búfer del lote que empieza en `start` (múltiplo de 64 KiB); nulo si no se puede.
+    ID3D12Resource* later_buffer(Lot& lot, std::uint64_t start, bool writable);
     bool take(std::uint64_t size, Place& out, void*& mapped);
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -115,6 +125,7 @@ private:
     // segunda copia de los mismos bytes en el mismo envío sería la misma.
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, Place> copies_;
     std::uint64_t copies_reused_ = 0;
+    std::uint64_t views_shifted_ = 0; // en su sitio gracias a un búfer que empieza más adelante
     // De lo copiado por no estar en un lote: veces y bytes por tramo de 256 MiB.
     std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> outside_;
     std::uint64_t writes_refused_ = 0; // escrituras pedidas sobre memoria que no está en un lote abierto

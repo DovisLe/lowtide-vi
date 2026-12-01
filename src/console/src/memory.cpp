@@ -112,6 +112,10 @@ struct State {
     MemoryOptions options;
     std::map<std::uint64_t, MemoryRegion> regions; // reservas y marcadores, por dirección
     std::map<std::uintptr_t, View> views;          // páginas físicas mostradas, por dirección
+    // Las reservas que nacen con su memoria y son un lote, por su dirección y con su
+    // tamaño: la tarjeta lee y escribe en ellas donde están.
+    std::map<std::uintptr_t, std::size_t> backed;
+    std::uint64_t backed_bytes = 0;
     std::unordered_map<std::size_t, Slice> pages;  // las páginas del juego, por número
     std::size_t next_page = frames_per_page;       // el número 0 significa "ninguna"
     std::uint64_t physical_bytes = 0;
@@ -191,7 +195,42 @@ void* virtual_alloc(void* base, std::size_t size, std::uint32_t kind, std::uint6
     parameter.Pointer = &requirements;
 
     void* at = nullptr;
-    if (host().virtual_alloc2 != nullptr) {
+    // Una reserva grande que nace con su memoria (así pide el juego sus fondos de
+    // búferes) se hace como un lote: una sección con su memoria ya comprometida,
+    // mostrada entera en la reserva. Para el juego es lo mismo; para la tarjeta es
+    // memoria que puede abrir, y deja de hacer falta copiarla.
+    constexpr std::size_t smallest_backed = std::size_t{1} << 20;
+    const bool backed = memory.options.card_readable && constrained && !placeholder &&
+                        (host_kind & ~static_cast<DWORD>(MEM_TOP_DOWN)) == (MEM_RESERVE | MEM_COMMIT) &&
+                        protect == PAGE_READWRITE && size >= smallest_backed && size % page_bytes == 0 &&
+                        host().virtual_alloc2 != nullptr && host().map_view3 != nullptr;
+    if (backed) {
+        auto section = std::make_shared<Section>();
+        section->handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
+            static_cast<DWORD>(std::uint64_t{size} >> 32), static_cast<DWORD>(size), nullptr);
+        void* place = section->handle != nullptr
+                          ? host().virtual_alloc2(GetCurrentProcess(), nullptr, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                PAGE_NOACCESS, &parameter, 1)
+                          : nullptr;
+        if (place != nullptr) {
+            at = host().map_view3(section->handle, GetCurrentProcess(), place, 0, size, MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE, nullptr, 0);
+            if (at == nullptr) {
+                VirtualFree(place, 0, MEM_RELEASE);
+            }
+        }
+        if (at != nullptr) {
+            section->committed = true;
+            section->bytes = size;
+            section->used.assign(size / page_bytes, true);
+            section->id = memory.next_section.fetch_add(1, std::memory_order_relaxed);
+            const std::lock_guard<std::mutex> lock(memory.mutex);
+            memory.views[reinterpret_cast<std::uintptr_t>(at)] = View{size, Slice{std::move(section), 0}};
+            memory.backed[reinterpret_cast<std::uintptr_t>(at)] = size;
+            memory.backed_bytes += size;
+        }
+    }
+    if (at == nullptr && host().virtual_alloc2 != nullptr) {
         at = host().virtual_alloc2(GetCurrentProcess(), base, size, host_kind, protect, constrained ? &parameter : nullptr,
             constrained ? 1 : 0);
     }
@@ -251,6 +290,33 @@ void* allocate_default(std::size_t size, std::uint64_t attributes, std::uint64_t
     return user;
 }
 
+// Soltar una reserva que es un lote: no es memoria privada, así que soltarla es quitar
+// su vista, y quitarle la memoria a un trozo no se puede (se queda como está).
+// Devuelve -1 si la dirección no es de una de esas reservas; si lo es, lo que hay que
+// contestar.
+int free_backed(State& memory, void* address, DWORD kind)
+{
+    const auto at = reinterpret_cast<std::uintptr_t>(address);
+    std::unique_lock<std::mutex> lock(memory.mutex);
+    auto next = memory.backed.upper_bound(at);
+    if (next == memory.backed.begin()) {
+        return -1;
+    }
+    const auto found = std::prev(next);
+    if (at >= found->first + found->second) {
+        return -1;
+    }
+    if ((kind & MEM_RELEASE) == 0 || at != found->first) {
+        return (kind & MEM_DECOMMIT) != 0 ? TRUE : FALSE;
+    }
+    memory.backed_bytes -= found->second;
+    memory.views.erase(found->first);
+    memory.regions.erase(found->first);
+    memory.backed.erase(found);
+    lock.unlock();
+    return UnmapViewOfFile(address) ? TRUE : FALSE;
+}
+
 void release_default(void* address, std::uint64_t attributes)
 {
     State& memory = state();
@@ -263,7 +329,9 @@ void release_default(void* address, std::uint64_t attributes)
             const std::lock_guard<std::mutex> lock(memory.mutex);
             memory.regions.erase(reinterpret_cast<std::uint64_t>(address));
         }
-        VirtualFree(address, 0, MEM_RELEASE);
+        if (free_backed(memory, address, MEM_RELEASE) < 0) {
+            VirtualFree(address, 0, MEM_RELEASE);
+        }
         return;
     }
     BlockHeader header;
@@ -643,6 +711,11 @@ HRESULT WINAPI D3D12ConfigureVirtualMemoryX(VirtualMemoryConfig* config)
 BOOL WINAPI own_VirtualFree(void* address, std::size_t size, DWORD kind)
 {
     State& memory = state();
+    // Una reserva que es un lote no es memoria privada: soltarla es quitar su vista, y
+    // quitarle la memoria a un trozo no se puede (se queda como está).
+    if (const int done = free_backed(memory, address, kind); done >= 0) {
+        return done;
+    }
     // Partir y juntar marcadores no cambia lo que hay reservado.
     if ((kind & MEM_RELEASE) != 0 && (kind & (free_preserve_placeholder | free_coalesce_placeholders)) == 0) {
         const std::lock_guard<std::mutex> lock(memory.mutex);
@@ -878,8 +951,11 @@ MemoryTotals memory_totals()
     const std::lock_guard<std::mutex> lock(memory.mutex);
     totals.physical_bytes = memory.physical_bytes;
     totals.physical_used_bytes = memory.physical_used_bytes;
+    totals.backed_bytes = memory.backed_bytes;
     for (const auto& [at, view] : memory.views) {
-        totals.view_bytes += view.size;
+        if (memory.backed.find(at) == memory.backed.end()) {
+            totals.view_bytes += view.size;
+        }
     }
     for (const auto& [base, region] : memory.regions) {
         if (region.kind == RegionKind::placeholder) {
@@ -915,6 +991,9 @@ std::vector<MemoryRegion> memory_regions()
         out.push_back(region);
     }
     for (const auto& [at, view] : memory.views) {
+        if (memory.backed.find(at) != memory.backed.end()) {
+            continue; // una reserva que es un lote: ya está en la lista como reserva
+        }
         MemoryRegion region;
         region.base = at;
         region.size = view.size;

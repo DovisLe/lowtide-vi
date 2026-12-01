@@ -67,6 +67,33 @@ DXGI_FORMAT depth_view_format(DXGI_FORMAT format)
     }
 }
 
+// La familia de un formato: los que pueden mirar una misma textura. Una vista con un
+// formato de otra familia hace que la tarjeta deje de funcionar, así que se comprueba
+// antes de crearla.
+int format_family(DXGI_FORMAT format)
+{
+    struct Range {
+        int first;
+        int last;
+    };
+    static constexpr Range families[] = {{1, 4}, {5, 8}, {9, 14}, {15, 18}, {19, 22}, {23, 25}, {27, 32}, {33, 38},
+        {39, 43}, {44, 47}, {48, 52}, {53, 59}, {60, 64}, {70, 72}, {73, 75}, {76, 78}, {79, 81}, {82, 84}, {94, 96},
+        {97, 99}};
+    const int value = static_cast<int>(format);
+    if (value == 87 || value == 90 || value == 91) {
+        return 87;
+    }
+    if (value == 88 || value == 92 || value == 93) {
+        return 88;
+    }
+    for (const Range& family : families) {
+        if (value >= family.first && value <= family.last) {
+            return family.first;
+        }
+    }
+    return value;
+}
+
 // Cómo se lee como textura lo que se creó para profundidad o sin tipo.
 DXGI_FORMAT read_format(DXGI_FORMAT format)
 {
@@ -104,8 +131,10 @@ D3D12_CPU_DESCRIPTOR_HANDLE target_view(State& s, const Texture& texture, const 
     std::uint32_t mip = 0;
     if (ref.described != 0 && ref.description[1] != 0) {
         std::memcpy(&view, ref.description, sizeof(view));
-        const DXGI_FORMAT asked = pc_format(static_cast<std::uint32_t>(view.Format));
-        view.Format = typed(asked != DXGI_FORMAT_UNKNOWN ? target_format(asked) : texture.format);
+        const DXGI_FORMAT asked = target_format(pc_format(static_cast<std::uint32_t>(view.Format)));
+        view.Format = typed(asked != DXGI_FORMAT_UNKNOWN && format_family(asked) == format_family(texture.format)
+                                ? asked
+                                : texture.format);
         // El nivel va en el mismo sitio en las vistas 2D y en las de lista.
         if (view.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
             if (view.Texture2D.MipSlice >= texture.mips) {
@@ -317,23 +346,19 @@ bool put_buffer_view(State& s, std::uint32_t index, std::uint64_t address, std::
                                  : raw ? 4
                                  : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
                                                                                                        : 0;
-    // Lo que la vista alcanza a leer manda sobre el tamaño que diga el recurso.
-    const std::uint64_t reach = (view.Buffer.FirstElement + view.Buffer.NumElements) * stride;
-    if (reach != 0) {
-        size = reach;
-    }
+    // Solo lo que la vista mira: desde su primer elemento y cuantos diga (lo que la
+    // vista alcanza a leer manda sobre el tamaño que diga el recurso).
+    const std::uint64_t first = view.Buffer.FirstElement * stride;
+    const std::uint64_t bytes = view.Buffer.NumElements != 0 ? view.Buffer.NumElements * stride : size > first ? size - first : 0;
     Place place;
-    bool readable = stride != 0 && size != 0 && size <= (std::uint64_t{1} << 30) && s.memory.view(address, size, place);
-    if (readable && place.offset % stride != 0) {
-        // En su sitio no cae en un múltiplo de su elemento: por copia, que sí.
-        readable = s.memory.copy(address, size, place, stride);
-    }
+    const bool readable = stride != 0 && bytes != 0 && bytes <= (std::uint64_t{1} << 30) &&
+                          s.memory.view(address + first, bytes, place, false, stride) && place.offset % stride == 0;
     if (!readable) {
         null_view(s, index);
         note(s, "vista de lectura de un búfer sin memoria legible o sin paso");
         return false;
     }
-    view.Buffer.FirstElement += place.offset / stride;
+    view.Buffer.FirstElement = place.offset / stride;
     s.device->CreateShaderResourceView(place.buffer, &view, at(s.views, index, s.view_step));
     ++s.draw_notes[place.in_place ? "vistas de búfer puestas, en su sitio" : "vistas de búfer puestas, por copia"];
     if (s.strides_mapped != nullptr && index < strides_count) {
@@ -352,7 +377,11 @@ void put_texture_view(State& s, std::uint32_t index, Texture& texture, This key,
     if (described) {
         // En un destino de dibujo, el formato de la vista pasa por las mismas
         // sustituciones que el de la textura (los de 16 bits de la consola).
-        const DXGI_FORMAT asked = texture.target ? target_format(view.Format) : view.Format;
+        DXGI_FORMAT asked = texture.target ? target_format(view.Format) : view.Format;
+        if (asked != DXGI_FORMAT_UNKNOWN && format_family(asked) != format_family(texture.format)) {
+            asked = DXGI_FORMAT_UNKNOWN;
+            note(s, "vista de lectura con un formato que no es de la familia del de su textura: con el de la textura");
+        }
         view.Format = read_format(asked == DXGI_FORMAT_UNKNOWN ? texture.format : asked);
         // La plantilla de una textura de profundidad es su segundo plano y se lee con
         // un formato propio; el plano dice cuál de los dos quiere la vista.
@@ -470,7 +499,9 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         // esa dirección, la vista mira su pareja: lo que la tarjeta dibujó está ahí y
         // no en la memoria del juego. (Idea de Jacob Szczepaniak, tsssgoofy/lowtide-vi#4.)
         for (auto& [title, twin] : s.textures) {
-            if (!twin.placed && (twin.target || twin.depth) && resource_address(title) == slot.subject) {
+            if (!twin.placed && (twin.target || twin.depth) && resource_address(title) == slot.subject &&
+                twin.width == description.width && twin.height == description.height &&
+                format_family(twin.format) == format_family(target_format(pc_format(description.format)))) {
                 put_texture_view(s, index, twin, title, true, view);
                 ++s.draw_notes["vistas sobre memoria colocada que es un destino de dibujo, puestas sobre su pareja"];
                 return;
@@ -539,16 +570,18 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
                                          : raw ? 4
                                          : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
                                                                                                                : 0;
-            const std::uint64_t reach = (view.Buffer.FirstElement + view.Buffer.NumElements) * stride;
-            const std::uint64_t size = reach != 0 ? reach : description.width;
+            const std::uint64_t first = view.Buffer.FirstElement * stride;
+            const std::uint64_t size = view.Buffer.NumElements != 0   ? view.Buffer.NumElements * stride
+                                       : description.width > first ? description.width - first
+                                                                   : 0;
             Place place;
-            if (!described || stride == 0 || size == 0 || !s.memory.view(address, size, place, true) ||
+            if (!described || stride == 0 || size == 0 || !s.memory.view(address + first, size, place, true, stride) ||
                 place.offset % stride != 0) {
                 null_view(s, index);
                 note(s, "vista de escritura de un búfer que no está en un lote abierto, sin poner");
                 return;
             }
-            view.Buffer.FirstElement += place.offset / stride;
+            view.Buffer.FirstElement = place.offset / stride;
             view.Buffer.CounterOffsetInBytes = 0;
             s.device->CreateUnorderedAccessView(place.buffer, nullptr, &view, handle);
             if (s.strides_mapped != nullptr && index < strides_count) {
@@ -564,7 +597,10 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
             return;
         }
         if (described) {
-            view.Format = typed(view.Format == DXGI_FORMAT_UNKNOWN ? texture->format : target_format(view.Format));
+            const DXGI_FORMAT wanted = target_format(view.Format);
+            view.Format = typed(wanted != DXGI_FORMAT_UNKNOWN && format_family(wanted) == format_family(texture->format)
+                                    ? wanted
+                                    : texture->format);
         } else {
             view = D3D12_UNORDERED_ACCESS_VIEW_DESC{};
             view.Format = typed(texture->format);
@@ -1072,7 +1108,7 @@ const HostPipeline* begin_compute(State& s, Binding& binding)
     if (!make_room(s)) {
         return nullptr;
     }
-    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline, BoundTargets{}, true);
+    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline, BoundTargets{});
     if (pipeline == nullptr) {
         note(s, "cálculo sin hacer: su operación no está (creándose o rechazada)");
         return nullptr;

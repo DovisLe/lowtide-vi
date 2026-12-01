@@ -36,7 +36,18 @@ namespace lt::graphics::host {
 struct ShaderSource {
     Digest name{};               // el resumen de su contenido de consola
     std::filesystem::path entry; // el archivo de la caché; vacío si no lo tiene
+    // Un sombreador que no dio el juego sino que está en un fichero (los de las
+    // operaciones precompiladas): dónde está su traducción se averigua al crear la
+    // operación, que es cuando hace falta leerlo, y no al pedirla.
+    std::filesystem::path container;
+    // Es de trazado de rayos y aquí no se hace: la operación que lo lleve no se crea
+    // (son cientos y atascarían la cola de las que sí hacen falta).
+    bool left_out = false;
 };
+
+// Si un sombreador de consola es de los de trazado de rayos que no se atienden. Los
+// mismos que deja fuera la capa de referencia (`pipeline/make.rs`, `left_out`).
+bool ray_tracing_only(std::span<const std::uint8_t> console_code);
 
 // Las etapas, en el orden en que las nombra una descripción de operación.
 enum PipelineStage : unsigned {
@@ -122,6 +133,12 @@ GraphicsState precompiled_state(std::span<const std::uint8_t> registers, std::sp
 
 // Si la operación prueba o escribe profundidad o plantilla (sin crearla).
 bool uses_depth(const PipelineDescription& description);
+
+// Si sus dibujos son un pase sobre la pantalla: sin vértices de entrada, sin profundidad
+// y con destino. Esos pases rellenan tablas una sola vez (las de luz, al primer
+// fotograma del mundo) y son pocos: se les espera más. De la capa de referencia
+// (`GraphicsState::screen_pass`).
+bool screen_pass(const PipelineDescription& description, const BoundTargets& bound);
 
 // Dónde van en la raíz las cosas de una etapa.
 struct StageBinding {

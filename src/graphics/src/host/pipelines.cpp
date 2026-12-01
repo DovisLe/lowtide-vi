@@ -3,6 +3,11 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <mutex>
+#include <string_view>
 
 #include <d3dcompiler.h>
 
@@ -79,6 +84,19 @@ bool dual_source(const D3D12_RENDER_TARGET_BLEND_DESC& target)
 void host_blend(D3D12_BLEND_DESC& blend, D3D12_RT_FORMAT_ARRAY& targets)
 {
     const unsigned count = std::min<unsigned>(targets.NumRenderTargets, 8);
+    // Un destino que no mezcla no debe nombrar factores (la tarjeta los valida igual), y
+    // la doble fuente en un destino que no sea el 0 no existe en PC: ese no mezcla.
+    for (unsigned index = 0; index < 8; ++index) {
+        D3D12_RENDER_TARGET_BLEND_DESC& target = blend.RenderTarget[index];
+        if (index != 0 && blend.IndependentBlendEnable && dual_source(target)) {
+            target.BlendEnable = FALSE;
+        }
+        if (!target.BlendEnable) {
+            target.SrcBlend = target.SrcBlendAlpha = D3D12_BLEND_ONE;
+            target.DestBlend = target.DestBlendAlpha = D3D12_BLEND_ZERO;
+            target.BlendOp = target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        }
+    }
     const bool per_target = blend.IndependentBlendEnable;
     bool integer_blends = false;
     for (unsigned index = 0; index < count; ++index) {
@@ -235,6 +253,40 @@ D3D12_BLEND alpha_factor(D3D12_BLEND factor)
     case D3D12_BLEND_INV_SRC1_COLOR: return D3D12_BLEND_INV_SRC1_ALPHA;
     default: return factor;
     }
+}
+
+// Dónde está la traducción de un sombreador. La de uno que está en un fichero se busca
+// la primera vez (hay que leerlo entero para saber su nombre en la caché).
+std::filesystem::path translation_of(const ShaderSource& source, bool& left_out)
+{
+    left_out = source.left_out;
+    if (!source.entry.empty() || source.container.empty()) {
+        return source.entry;
+    }
+    static std::mutex mutex;
+    static std::map<const ShaderSource*, std::pair<std::filesystem::path, bool>> known;
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        const auto found = known.find(&source);
+        if (found != known.end()) {
+            left_out = found->second.second;
+            return found->second.first;
+        }
+    }
+    std::filesystem::path entry;
+    std::ifstream file(source.container, std::ios::binary);
+    const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    left_out = ray_tracing_only(bytes);
+    const ShaderStore* const cache = store();
+    if (!left_out && !bytes.empty() && cache != nullptr) {
+        const int translation = cache->has(bytes);
+        if (translation >= 0) {
+            entry = cache->path_of(bytes, static_cast<std::size_t>(translation));
+        }
+    }
+    const std::lock_guard<std::mutex> lock(mutex);
+    known[&source] = {entry, left_out};
+    return entry;
 }
 
 const char* const stage_words[stage_count] = {"vértices", "píxeles", "dominio", "casco", "geometría", "cálculo",
@@ -453,6 +505,25 @@ GraphicsState precompiled_state(std::span<const std::uint8_t> registers, std::sp
     return out;
 }
 
+bool ray_tracing_only(std::span<const std::uint8_t> console_code)
+{
+    for (const std::string_view name : {std::string_view("CS_RaytracingResolve"), std::string_view("CS_ScreenProbes_ActivateRays")}) {
+        if (std::search(console_code.begin(), console_code.end(), name.begin(), name.end()) != console_code.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool screen_pass(const PipelineDescription& description, const BoundTargets& bound)
+{
+    if (description.stages[stage_compute] != nullptr || description.stages[stage_mesh] != nullptr || bound.colours == 0 ||
+        bound.kind != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || uses_depth(description)) {
+        return false;
+    }
+    return description.per_targets ? dword(description.layout, 0x4c) == 0 : description.state.inputs.empty();
+}
+
 bool uses_depth(const PipelineDescription& description)
 {
     if (description.per_targets) {
@@ -584,12 +655,18 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
     std::vector<Translated> shaders(wanted.size());
     std::vector<StageShader> staged;
     for (std::size_t index = 0; index < wanted.size(); ++index) {
-        if (wanted[index].source->entry.empty()) {
+        bool left_out = false;
+        const std::filesystem::path entry = translation_of(*wanted[index].source, left_out);
+        if (left_out) {
+            why = "es de trazado de rayos, que aquí no se hace";
+            return false;
+        }
+        if (entry.empty()) {
             why = "un sombreador suyo no está en la caché de traducciones";
             return false;
         }
         std::string reason;
-        const Found found = read_entry(wanted[index].source->entry, shaders[index], reason);
+        const Found found = read_entry(entry, shaders[index], reason);
         if (found != Found::translated) {
             why = found == Found::refused ? "el traductor rechazó un sombreador suyo: " + reason
                                           : "la traducción de un sombreador suyo no se deja leer";
@@ -597,6 +674,13 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
         }
         if (shaders[index].stage != wanted[index].expected) {
             why = "la traducción de un sombreador suyo es de otra etapa";
+            return false;
+        }
+        // Los que leen la memoria del juego por dirección son el constructor de
+        // estructuras de trazado de rayos y quienes las recorren.
+        if (std::find(shaders[index].root_srvs.begin(), shaders[index].root_srvs.end(), slot_memory) !=
+            shaders[index].root_srvs.end()) {
+            why = "lee la memoria del juego por dirección (trazado de rayos), que aquí no se hace";
             return false;
         }
         staged.push_back({&shaders[index], wanted[index].visibility});

@@ -592,9 +592,9 @@ void stop_makers()
 
 } // namespace
 
-const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound,
-    bool compute)
+const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound)
 {
+    const bool compute = description->stages[stage_compute] != nullptr;
     // Solo las precompiladas dependen de dónde se dibuja; y las de mallas, ni de la forma.
     std::pair<const PipelineDescription*, BoundTargets> key{description, BoundTargets{}};
     if (description->per_targets) {
@@ -620,7 +620,9 @@ const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* 
     }
     State::Made& made = *found->second;
     int status = made.status.load(std::memory_order_acquire);
-    double& left = compute ? s.pipeline_wait_compute_left_ms : s.pipeline_wait_left_ms;
+    // Las cifras de la capa de referencia: medio segundo por fotograma, y diez para los
+    // pases sobre la pantalla (por debajo de los 30 s del vigilante del juego).
+    double& left = screen_pass(*description, bound) ? s.pipeline_wait_screen_left_ms : s.pipeline_wait_left_ms;
     if (status == 0 && left > 0) {
         const double before = clock_ms();
         double waited = 0;
@@ -963,8 +965,8 @@ void present(This source, This overlay_title)
         return;
     }
     ++s.presents;
-    s.pipeline_wait_left_ms = 150;
-    s.pipeline_wait_compute_left_ms = 1000;
+    s.pipeline_wait_left_ms = 500;
+    s.pipeline_wait_screen_left_ms = 10000;
     s.last_presented = source;
     Texture* texture = texture_for(s, source);
     const DXGI_FORMAT format = texture != nullptr ? shown(texture->format) : DXGI_FORMAT_UNKNOWN;

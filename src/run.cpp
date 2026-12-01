@@ -211,9 +211,11 @@ void print_calls()
     }
     const console::MemoryTotals memory = console::memory_totals();
     const auto megabytes = [](std::uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
-    std::printf("  memoria de consola: %.1f MiB reservados (%.1f con contenido), %.1f MiB de reparto general en %llu bloques,\n"
+    std::printf("  memoria de consola: %.1f MiB reservados (%.1f con contenido, %.1f en lotes que la tarjeta puede abrir),\n"
+                "    %.1f MiB de reparto general en %llu bloques,\n"
                 "    %.1f MiB de páginas físicas (%.1f usadas), %.1f MiB apartados para mostrarlas\n",
-        megabytes(memory.reserved_bytes), megabytes(memory.committed_bytes), megabytes(memory.heap_bytes),
+        megabytes(memory.reserved_bytes), megabytes(memory.committed_bytes), megabytes(memory.backed_bytes),
+        megabytes(memory.heap_bytes),
         static_cast<unsigned long long>(memory.heap_blocks), megabytes(memory.physical_bytes),
         megabytes(memory.physical_used_bytes), megabytes(memory.placeholder_bytes));
     for (const console::MemoryRegion& region : console::memory_regions()) {
@@ -345,6 +347,37 @@ LONG WINAPI on_unhandled(EXCEPTION_POINTERS* info)
         }
     }
     print_stack(*info->ContextRecord, 24);
+    // Ayuda para investigar un fallo: con LOWTIDE_FAULT_DUMP=<posición>:<bytes>[,...]
+    // (hexadecimal, posiciones dentro del ejecutable del juego) se vuelcan esas zonas de
+    // su memoria tal como están en el momento del fallo, y el reloj de alta resolución.
+    char wanted[256];
+    if (const DWORD length = GetEnvironmentVariableA("LOWTIDE_FAULT_DUMP", wanted, sizeof(wanted));
+        length != 0 && length < sizeof(wanted)) {
+        LARGE_INTEGER now;
+        LARGE_INTEGER rate;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&rate);
+        std::printf("  reloj: %lld a %lld por segundo\n", now.QuadPart, rate.QuadPart);
+        for (const char* cursor = wanted; *cursor != 0;) {
+            char* end = nullptr;
+            const std::uint64_t rva = std::strtoull(cursor, &end, 16);
+            std::uint64_t bytes = 0;
+            if (end != nullptr && *end == ':') {
+                bytes = std::strtoull(end + 1, &end, 16);
+            }
+            cursor = end != nullptr && *end == ',' ? end + 1 : "";
+            for (std::uint64_t at = 0; at < bytes && bytes <= 0x10000; at += 8) {
+                std::uint64_t value = 0;
+                SIZE_T read = 0;
+                ReadProcessMemory(GetCurrentProcess(), g_title->title().base + rva + at, &value, sizeof(value), &read);
+                if (at % 32 == 0) {
+                    std::printf("%s  %#llx:", at == 0 ? "" : "\n", static_cast<unsigned long long>(rva + at));
+                }
+                std::printf(read == sizeof(value) ? " %016llx" : " ----------------", static_cast<unsigned long long>(value));
+            }
+            std::printf("\n");
+        }
+    }
     print_calls();
     TerminateProcess(GetCurrentProcess(), exit_crashed);
     return EXCEPTION_EXECUTE_HANDLER;
