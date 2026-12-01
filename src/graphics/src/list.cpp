@@ -12,11 +12,14 @@
 #include <mutex>
 #include <vector>
 
+#include <intrin.h>
 #include <malloc.h>
 
 #include "descriptor.h"
 #include "device.h"
 #include "host/host.h"
+#include "lt/graphics/capture.h"
+#include "pipeline.h"
 
 namespace lt::graphics {
 
@@ -186,6 +189,26 @@ void WINAPI clear_colour(This self, std::uint64_t handle, const float* colour, s
     list.recording.push_back(op);
 }
 
+// Poner una operación de dibujo. Se apunta como el resto de métodos de estado y, si hay
+// tarjeta, se graba para que la operación exista allí cuando la lista se envíe.
+void WINAPI set_pipeline(This self, This pipeline)
+{
+    tally(Kind::list, 25);
+    capture::record(25, reinterpret_cast<std::uint64_t>(_ReturnAddress()), {reinterpret_cast<std::uint64_t>(pipeline)});
+    if (!host::active()) {
+        return;
+    }
+    host::Op op;
+    op.kind = host::OpKind::set_pipeline;
+    op.pipeline = pipeline_description(pipeline);
+    if (op.pipeline == nullptr) {
+        return;
+    }
+    List& list = list_of(self);
+    const std::lock_guard<std::mutex> lock(list.mutex);
+    list.recording.push_back(op);
+}
+
 // Las listas nuevas tienen dos métodos más detrás de los borrados: todo lo que va de la
 // posición 59 en adelante está dos más allá.
 unsigned placed(unsigned position, bool newer)
@@ -224,6 +247,7 @@ Table build_list_table(bool newer)
         made[148] = slot(&allocate_upload);
     }
     fill_state_methods(made, newer); // los de estado, con sus argumentos (list_state.cpp)
+    made[25] = slot(&set_pipeline);
     return made;
 }
 

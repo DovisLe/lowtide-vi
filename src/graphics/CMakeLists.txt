@@ -25,6 +25,8 @@ add_library(lt_graphics STATIC
     src/host/blake3.h
     src/host/host.cpp
     src/host/host.h
+    src/host/pipelines.cpp
+    src/host/pipelines.h
     src/host/shaders.cpp
     src/host/shaders.h
     src/fence.h

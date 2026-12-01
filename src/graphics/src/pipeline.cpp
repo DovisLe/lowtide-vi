@@ -2,18 +2,22 @@
 // que luego pone en las listas.
 //
 // El objeto lleva, detrás de la cabecera, 32 bytes que el juego copia por su cuenta a la
-// lista al usarlo: se quedan a cero. Este dispositivo solo escucha: no compila nada,
-// cuenta lo que se le pide y cuántos sombreadores distintos pasan. Formas de
-// `crates/victory-gpu/src/pipeline.rs` de la capa de referencia.
+// lista al usarlo: se quedan a cero. De cada operación se guarda lo que hace falta para
+// crearla en la tarjeta cuando una lista la use: qué sombreadores lleva (por el resumen
+// de su contenido y dónde está su traducción) y su estado de dibujo. Aquí no se compila
+// nada. Formas de `crates/victory-gpu/src/pipeline.rs` de la capa de referencia.
 #include "pipeline.h"
 
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
-#include <set>
 #include <string>
+#include <tuple>
 
+#include "host/host.h"
+#include "host/pipelines.h"
 #include "host/shaders.h"
 
 namespace lt::graphics {
@@ -44,13 +48,22 @@ struct StreamDescription {
 struct Pipeline {
     Object object;
     std::uint32_t packet[8] = {};
+    // Lo nuestro, detrás de la forma de la consola.
+    host::PipelineDescription description;
+
+    ~Pipeline() { host::forget_pipeline(&description); }
 };
 static_assert(offsetof(Pipeline, packet) == 0x10);
 
+// Cada sombreador distinto que da el juego, por el resumen de su contenido, con dónde
+// está su traducción (si la caché la tiene) y con cuál de las huellas.
+struct Known {
+    host::ShaderSource source;
+    int translation = -1;
+};
+
 std::mutex g_mutex;
-// Cada sombreador distinto que da el juego, por el resumen de su contenido, y si la
-// caché de traducciones lo tiene.
-std::map<host::Digest, int> g_shaders; // con cuál de las huellas de la caché está, o -1
+std::map<host::Digest, Known> g_shaders;
 constexpr unsigned translations_counted = 4;
 std::atomic<std::uint64_t> g_shaders_cached[translations_counted] = {};
 std::atomic<std::uint64_t> g_shader_bytes{0};
@@ -65,17 +78,7 @@ std::atomic<std::uint64_t> g_refused{0};
 // su código a +8. Tipos y tamaños, de `subobject` en la capa de referencia; la consola
 // numera los sombreadores de amplificación y de mallas 23 y 24 (en PC, 24 y 25), y sus
 // tipos propios del 25 en adelante no tienen tamaño conocido.
-enum Stage : unsigned {
-    stage_vertex,
-    stage_pixel,
-    stage_domain,
-    stage_hull,
-    stage_geometry,
-    stage_compute,
-    stage_amplification,
-    stage_mesh,
-    stage_count,
-};
+using host::stage_count;
 constexpr const char* stage_names[stage_count] = {"vértices", "píxeles", "dominio", "casco", "geometría", "cálculo",
     "amplificación", "mallas"};
 
@@ -87,14 +90,14 @@ struct Piece {
 Piece piece(std::uint32_t kind)
 {
     switch (kind) {
-    case 1: return {24, stage_vertex};
-    case 2: return {24, stage_pixel};
-    case 3: return {24, stage_domain};
-    case 4: return {24, stage_hull};
-    case 5: return {24, stage_geometry};
-    case 6: return {24, stage_compute};
-    case 23: return {24, stage_amplification};
-    case 24: return {24, stage_mesh};
+    case 1: return {24, host::stage_vertex};
+    case 2: return {24, host::stage_pixel};
+    case 3: return {24, host::stage_domain};
+    case 4: return {24, host::stage_hull};
+    case 5: return {24, host::stage_geometry};
+    case 6: return {24, host::stage_compute};
+    case 23: return {24, host::stage_amplification};
+    case 24: return {24, host::stage_mesh};
     case 0: return {16};
     case 12:
     case 19: return {24};
@@ -120,37 +123,67 @@ std::atomic<std::uint64_t> g_stage_pieces[stage_count] = {};
 std::atomic<std::uint64_t> g_streams_cut{0};    // con una pieza de tipo desconocido
 std::atomic<std::uint32_t> g_first_unknown{~0u}; // el primer tipo desconocido visto
 
-void note_shader(const Bytecode& bytecode)
+// Una muestra barata del contenido: principio y final. Muchas operaciones comparten el
+// mismo código en la misma dirección, y resumirlo entero cada vez no hace falta; la
+// muestra descubre el caso raro de que el juego haya puesto otro código en el mismo sitio.
+std::uint64_t sample_of(const Bytecode& bytecode)
+{
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto feed = [&](std::size_t from, std::size_t to) {
+        for (std::size_t index = from; index < to; ++index) {
+            hash = (hash ^ bytecode.code[index]) * 1099511628211ull;
+        }
+    };
+    const std::size_t edge = std::min<std::size_t>(bytecode.size, 256);
+    feed(0, edge);
+    feed(bytecode.size - edge, bytecode.size);
+    return hash;
+}
+
+// El sombreador que da el juego, ya conocido o recién apuntado; nulo si no da ninguno.
+const host::ShaderSource* note_shader(const Bytecode& bytecode)
 {
     if (bytecode.code == nullptr || bytecode.size == 0) {
-        return;
+        return nullptr;
     }
+    using Seen = std::tuple<const std::uint8_t*, std::size_t, std::uint64_t>;
+    static std::map<Seen, const host::ShaderSource*> seen;
+    const Seen where{bytecode.code, bytecode.size, sample_of(bytecode)};
     {
-        // Muchas operaciones comparten el mismo código en la misma dirección: se mira
-        // cada dirección una sola vez.
-        static std::set<std::pair<const std::uint8_t*, std::size_t>> seen;
         const std::lock_guard<std::mutex> lock(g_mutex);
-        if (!seen.insert({bytecode.code, bytecode.size}).second) {
-            return;
+        const auto found = seen.find(where);
+        if (found != seen.end()) {
+            return found->second;
         }
     }
     const std::span<const std::uint8_t> code(bytecode.code, bytecode.size);
     const host::Digest name = host::ShaderStore::name(code);
     {
         const std::lock_guard<std::mutex> lock(g_mutex);
-        if (!g_shaders.emplace(name, -1).second) {
-            return;
+        const auto found = g_shaders.find(name);
+        if (found != g_shaders.end()) {
+            seen[where] = &found->second.source;
+            return &found->second.source;
         }
     }
-    g_shader_bytes.fetch_add(bytecode.size, std::memory_order_relaxed);
+    Known known;
+    known.source.name = name;
     const host::ShaderStore* store = host::store();
-    const int which = store != nullptr ? store->has(code) : -1;
-    if (which >= 0) {
-        g_shaders_cached[std::min<unsigned>(static_cast<unsigned>(which), translations_counted - 1)].fetch_add(1,
-            std::memory_order_relaxed);
-        const std::lock_guard<std::mutex> lock(g_mutex);
-        g_shaders[name] = which;
+    known.translation = store != nullptr ? store->has(code) : -1;
+    if (known.translation >= 0) {
+        known.source.entry = store->path_of(code, static_cast<std::size_t>(known.translation));
     }
+    const std::lock_guard<std::mutex> lock(g_mutex);
+    const auto [placed, fresh] = g_shaders.emplace(name, std::move(known));
+    if (fresh) {
+        g_shader_bytes.fetch_add(bytecode.size, std::memory_order_relaxed);
+        if (placed->second.translation >= 0) {
+            g_shaders_cached[std::min<unsigned>(static_cast<unsigned>(placed->second.translation), translations_counted - 1)]
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    seen[where] = &placed->second.source;
+    return &placed->second.source;
 }
 
 const Table& table()
@@ -166,11 +199,11 @@ const Table& table()
     return built;
 }
 
-HRESULT make(const Guid* asked, This* out)
+Pipeline* fresh()
 {
     Pipeline* pipeline = new Pipeline;
     pipeline->object.table = table().data();
-    return hand_out(Kind::pipeline, pipeline, asked, out);
+    return pipeline;
 }
 
 HRESULT WINAPI create_graphics(This, const GraphicsHead* description, const Guid* asked, This* out)
@@ -179,11 +212,14 @@ HRESULT WINAPI create_graphics(This, const GraphicsHead* description, const Guid
     if (description == nullptr) {
         return E_INVALIDARG;
     }
-    for (const Bytecode& stage : description->stages) {
-        note_shader(stage);
+    // La descripción entera de PC, con su estado detrás de los sombreadores: el juego
+    // no la usa (cero llamadas en el arranque), así que el estado no se lee todavía.
+    Pipeline* pipeline = fresh();
+    for (unsigned stage = 0; stage < 5; ++stage) {
+        pipeline->description.stages[stage] = note_shader(description->stages[stage]);
     }
     g_graphics.fetch_add(1, std::memory_order_relaxed);
-    return make(asked, out);
+    return hand_out(Kind::pipeline, pipeline, asked, out);
 }
 
 HRESULT create_compute_from(const ComputeHead* description, const Guid* asked, This* out)
@@ -191,9 +227,10 @@ HRESULT create_compute_from(const ComputeHead* description, const Guid* asked, T
     if (description == nullptr) {
         return E_INVALIDARG;
     }
-    note_shader(description->stage);
+    Pipeline* pipeline = fresh();
+    pipeline->description.stages[host::stage_compute] = note_shader(description->stage);
     g_compute.fetch_add(1, std::memory_order_relaxed);
-    return make(asked, out);
+    return hand_out(Kind::pipeline, pipeline, asked, out);
 }
 
 HRESULT WINAPI create_compute(This, const ComputeHead* description, const Guid* asked, This* out)
@@ -218,7 +255,9 @@ HRESULT WINAPI create_stream(This, const StreamDescription* description, const G
     }
     g_streams.fetch_add(1, std::memory_order_relaxed);
     g_stream_bytes.fetch_add(description->size, std::memory_order_relaxed);
-    // Recorrer las piezas: sombreadores por etapa y código distinto. Una pieza de tipo
+    Pipeline* pipeline = fresh();
+    pipeline->description.has_state = true;
+    // Recorrer las piezas: los sombreadores, por etapa, y el estado. Una pieza de tipo
     // desconocido corta el recorrido (no se sabe dónde empieza la siguiente).
     if (description->stream != nullptr) {
         std::size_t at = 0;
@@ -232,18 +271,23 @@ HRESULT WINAPI create_stream(This, const StreamDescription* description, const G
                 g_first_unknown.compare_exchange_strong(none, kind);
                 break;
             }
-            if (found.stage >= 0 && at + found.size <= description->size) {
+            if (at + found.size > description->size) {
+                break;
+            }
+            if (found.stage >= 0) {
                 Bytecode code;
                 std::memcpy(&code, description->stream + at + 8, sizeof(code));
                 if (code.code != nullptr && code.size != 0) {
                     g_stage_pieces[found.stage].fetch_add(1, std::memory_order_relaxed);
-                    note_shader(code);
+                    pipeline->description.stages[found.stage] = note_shader(code);
                 }
+            } else {
+                pipeline->description.state.read(kind, description->stream + at);
             }
             at += found.size;
         }
     }
-    return make(asked, out);
+    return hand_out(Kind::pipeline, pipeline, asked, out);
 }
 
 // Dos métodos de creación cuya descripción no se conoce. La capa de referencia los
@@ -267,6 +311,14 @@ void fill_pipeline_methods(Table& device)
     device[62] = slot(&create_compute_x);
     device[67] = slot(&create_unknown);
     device[86] = slot(&create_stream);
+}
+
+const host::PipelineDescription* pipeline_description(This pipeline)
+{
+    if (pipeline == nullptr || reinterpret_cast<const Object*>(pipeline)->table != table().data()) {
+        return nullptr;
+    }
+    return &reinterpret_cast<const Pipeline*>(pipeline)->description;
 }
 
 std::vector<std::string> pipeline_summary()

@@ -73,6 +73,8 @@ enum class Found {
 
 // Una entrada tal como está en disco.
 Found decode(std::span<const std::uint8_t> entry, Translated& out, std::string& reason);
+// La entrada de un archivo de la caché.
+Found read_entry(const std::filesystem::path& file, Translated& out, std::string& reason);
 // Lo contrario, para las pruebas y para quien llene una caché propia.
 std::vector<std::uint8_t> encode(const Translated& shader);
 

@@ -281,7 +281,12 @@ Found ShaderStore::find(std::span<const std::uint8_t> console_code, Translated& 
     if (which < 0) {
         return Found::missing;
     }
-    std::ifstream file(path_of(console_code, static_cast<std::size_t>(which)), std::ios::binary | std::ios::ate);
+    return read_entry(path_of(console_code, static_cast<std::size_t>(which)), out, reason);
+}
+
+Found read_entry(const std::filesystem::path& path, Translated& out, std::string& reason)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) {
         return Found::missing;
     }

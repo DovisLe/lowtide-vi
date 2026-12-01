@@ -14,8 +14,9 @@
 // - todas las órdenes a la tarjeta salen de un solo sitio, bajo un cerrojo: las listas
 //   del juego son grabaciones baratas, no listas de la tarjeta.
 //
-// Por ahora sabe: borrar un destino de color y presentar. Los dibujos necesitan los
-// sombreadores traducidos y todavía solo se cuentan.
+// Por ahora sabe: borrar un destino de color, presentar y crear en la tarjeta las
+// operaciones de dibujo que las listas ponen (con los sombreadores ya traducidos de la
+// caché). Los dibujos todavía solo se cuentan.
 
 #include <cstdint>
 #include <string>
@@ -34,8 +35,11 @@ bool start(const Options& options, std::string& error);
 void stop();
 bool active();
 
+struct PipelineDescription;
+
 enum class OpKind : std::uint32_t {
     clear_colour, // borrar un destino de color entero
+    set_pipeline, // poner una operación de dibujo
 };
 
 // Una orden grabada por una lista del juego.
@@ -44,6 +48,7 @@ struct Op {
     This resource = nullptr;       // la textura del juego sobre la que actúa
     std::uint32_t view_format = 0; // formato de la vista con que la nombró (0 = el suyo)
     float colour[4] = {};
+    const PipelineDescription* pipeline = nullptr; // la operación que se pone
 };
 using Recording = std::vector<Op>;
 
@@ -53,6 +58,8 @@ void replay(const Recording& recording);
 void present(This source);
 // El juego ha soltado una textura: su pareja en la tarjeta deja de hacer falta.
 void forget(This resource);
+// Lo mismo con una operación de dibujo.
+void forget_pipeline(const PipelineDescription* description);
 // Lee un píxel de la pareja en la tarjeta de `resource` (envía lo pendiente y espera).
 bool read_pixel(This resource, std::uint32_t x, std::uint32_t y, std::uint8_t rgba[4]);
 

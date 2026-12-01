@@ -12,6 +12,7 @@
 
 #include "../resource.h"
 #include "../resource_types.h"
+#include "pipelines.h"
 
 namespace lt::graphics::host {
 
@@ -56,6 +57,21 @@ struct State {
     bool pending = false; // hay órdenes en la lista sin enviar
 
     std::map<This, Texture> textures;
+    // Las operaciones de dibujo que alguna lista ha puesto: creada, o por qué no.
+    struct Made {
+        HostPipeline pipeline;
+        bool usable = false;
+    };
+    std::map<const PipelineDescription*, Made> pipelines;
+    std::uint64_t pipelines_made = 0;
+    std::uint64_t pipelines_mesh = 0;
+    std::uint64_t pipelines_compute = 0;
+    std::uint64_t pipelines_rectangles = 0;
+    std::uint64_t pipelines_failed = 0;
+    std::uint64_t pipeline_sets = 0;
+    double pipeline_ms = 0;
+    double pipeline_slowest_ms = 0;
+    std::map<std::string, std::uint64_t> pipeline_failures; // por motivo
 
     ComPtr<IDXGISwapChain3> swap_chain;
     HWND window = nullptr;
@@ -486,6 +502,7 @@ void stop()
         CloseHandle(s.fence_event);
     }
     s.textures.clear();
+    s.pipelines.clear();
     s.swap_chain.Reset();
     s.readback.Reset();
     s.view_heap.Reset();
@@ -506,6 +523,39 @@ bool active()
     return g_active.load(std::memory_order_acquire);
 }
 
+// La operación de la tarjeta para una del juego: se crea la primera vez que una lista
+// enviada la pone. Nulo si no se pudo (el motivo queda contado).
+const HostPipeline* pipeline_for(State& s, const PipelineDescription* description)
+{
+    ++s.pipeline_sets;
+    const auto found = s.pipelines.find(description);
+    if (found != s.pipelines.end()) {
+        return found->second.usable ? &found->second.pipeline : nullptr;
+    }
+    State::Made& made = s.pipelines[description];
+    std::string why;
+    LARGE_INTEGER before;
+    LARGE_INTEGER after;
+    LARGE_INTEGER rate;
+    QueryPerformanceCounter(&before);
+    made.usable = make_pipeline(s.device.Get(), *description, made.pipeline, why);
+    QueryPerformanceCounter(&after);
+    QueryPerformanceFrequency(&rate);
+    const double ms = 1000.0 * static_cast<double>(after.QuadPart - before.QuadPart) / static_cast<double>(rate.QuadPart);
+    s.pipeline_ms += ms;
+    s.pipeline_slowest_ms = ms > s.pipeline_slowest_ms ? ms : s.pipeline_slowest_ms;
+    if (!made.usable) {
+        ++s.pipelines_failed;
+        ++s.pipeline_failures[why];
+        return nullptr;
+    }
+    ++s.pipelines_made;
+    s.pipelines_mesh += made.pipeline.mesh ? 1 : 0;
+    s.pipelines_compute += made.pipeline.compute ? 1 : 0;
+    s.pipelines_rectangles += made.pipeline.rectangles ? 1 : 0;
+    return &made.pipeline;
+}
+
 void replay(const Recording& recording)
 {
     if (!active() || recording.empty()) {
@@ -521,8 +571,26 @@ void replay(const Recording& recording)
         case OpKind::clear_colour:
             clear_colour(s, op);
             break;
+        case OpKind::set_pipeline:
+            pipeline_for(s, op.pipeline);
+            break;
         }
     }
+}
+
+void forget_pipeline(const PipelineDescription* description)
+{
+    if (!active()) {
+        return;
+    }
+    State& s = state();
+    const std::lock_guard<std::mutex> lock(s.mutex);
+    const auto found = s.pipelines.find(description);
+    if (found == s.pipelines.end()) {
+        return;
+    }
+    flush(s); // puede haber órdenes pendientes que la usan
+    s.pipelines.erase(found);
 }
 
 void present(This source)
@@ -651,6 +719,23 @@ std::vector<std::string> summary()
                   std::to_string(s.presents_shown) + " enseñados en la ventana, " + std::to_string(s.presents_no_window) +
                   " sin ventana, " + std::to_string(s.presents_not_shown) + " de un formato que no se enseña; " +
                   std::to_string(s.submissions) + " envíos a la tarjeta");
+    if (s.pipeline_sets != 0) {
+        char text[320];
+        std::snprintf(text, sizeof(text),
+            "tarjeta, operaciones de dibujo: %llu creadas (%llu de mallas, %llu de cálculo, %llu de rectángulos) y %llu que no "
+            "se pudieron, en %.0f ms (la más lenta, %.0f ms); puestas por las listas %llu veces",
+            static_cast<unsigned long long>(s.pipelines_made), static_cast<unsigned long long>(s.pipelines_mesh),
+            static_cast<unsigned long long>(s.pipelines_compute), static_cast<unsigned long long>(s.pipelines_rectangles),
+            static_cast<unsigned long long>(s.pipelines_failed), s.pipeline_ms, s.pipeline_slowest_ms,
+            static_cast<unsigned long long>(s.pipeline_sets));
+        out.emplace_back(text);
+        std::size_t reasons = 0;
+        for (const auto& [why, count] : s.pipeline_failures) {
+            if (reasons++ < 12) {
+                out.push_back("tarjeta, operación no creada (" + std::to_string(count) + "): " + why);
+            }
+        }
+    }
     if (s.swap_chain != nullptr) {
         out.push_back("tarjeta, lo presentado mide " + std::to_string(s.shown_width) + " x " +
                       std::to_string(s.shown_height) + " (formato " + std::to_string(static_cast<unsigned>(s.shown_format)) +
