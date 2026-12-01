@@ -11,6 +11,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include "../resource_types.h"
 #include "host.h"
 #include "memory.h"
 #include "pipelines.h"
@@ -187,6 +188,9 @@ void flush(State& s);
 void transition(State& s, ID3D12Resource* resource, D3D12_RESOURCE_STATES& current, D3D12_RESOURCE_STATES wanted);
 // La pareja en la tarjeta de una textura del juego, creada la primera vez que hace falta.
 Texture* texture_for(State& s, This title);
+// Lo mismo a partir de una descripción, con la clave que se le dé (las texturas que el
+// juego coloca él mismo en su memoria no tienen objeto: su clave es su dirección).
+Texture* texture_described(State& s, This key, const ResourceDescription& description);
 DXGI_FORMAT typed(DXGI_FORMAT format);
 const HostPipeline* pipeline_for(State& s, const PipelineDescription* description);
 

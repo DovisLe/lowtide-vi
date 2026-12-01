@@ -167,8 +167,17 @@ Texture* texture_for(State& s, This title)
         return &found->second;
     }
     ResourceDescription description;
-    if (!resource_describe(title, description) || description.dimension != resource_dimension::texture_2d ||
-        description.width == 0 || description.width > 16384 || description.height == 0) {
+    return resource_describe(title, description) ? texture_described(s, title, description) : nullptr;
+}
+
+Texture* texture_described(State& s, This title, const ResourceDescription& description)
+{
+    const auto found = s.textures.find(title);
+    if (found != s.textures.end()) {
+        return &found->second;
+    }
+    if (description.dimension != resource_dimension::texture_2d || description.width == 0 || description.width > 16384 ||
+        description.height == 0) {
         return nullptr;
     }
     constexpr std::uint32_t allow_render_target = 1;

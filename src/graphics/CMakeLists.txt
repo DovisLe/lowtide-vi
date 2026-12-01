@@ -31,6 +31,8 @@ add_library(lt_graphics STATIC
     src/host/title_root.h
     src/host/memory.cpp
     src/host/memory.h
+    src/host/samplers.cpp
+    src/host/samplers.h
     src/host/pipelines.cpp
     src/host/pipelines.h
     src/host/shaders.cpp
@@ -123,3 +125,18 @@ endif()
 
 add_test(NAME lt_shader_store_tests COMMAND lt_shader_store_tests)
 set_tests_properties(lt_shader_store_tests PROPERTIES TIMEOUT 120)
+
+# Los muestreadores del juego pasados a los de la tarjeta.
+add_executable(lt_sampler_tests
+    tests/sampler_tests.cpp)
+target_link_libraries(lt_sampler_tests PRIVATE lt_graphics)
+target_include_directories(lt_sampler_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(lt_sampler_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(lt_sampler_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_test(NAME lt_sampler_tests COMMAND lt_sampler_tests)
+set_tests_properties(lt_sampler_tests PROPERTIES TIMEOUT 120)

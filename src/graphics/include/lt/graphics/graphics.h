@@ -52,6 +52,13 @@ struct GameMemoryPlace {
 using MemoryLocator = bool (*)(std::uint64_t address, GameMemoryPlace& out);
 void set_memory_locator(MemoryLocator locator);
 
+// El juego manda a la tarjeta poner páginas de su almacén en direcciones del rango de la
+// tarjeta. Quien reparte la memoria del juego lo hace de verdad: `to` pasa a mostrar las
+// mismas páginas que `from` (o ninguna, con `from` 0). Sin esto, ese rango no tiene
+// memoria detrás y lo que el juego carga por partes no se puede leer.
+using PageMapper = bool (*)(std::uint64_t to, std::uint64_t from, std::uint64_t bytes);
+void set_page_mapper(PageMapper mapper);
+
 // Guarda en un PNG lo último que el juego presentó en la tarjeta. Falso si no hay nada.
 bool save_frame(const std::filesystem::path& file);
 

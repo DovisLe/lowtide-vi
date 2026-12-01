@@ -164,12 +164,18 @@ struct Counters {
     std::atomic<std::uint64_t> page_mapping_calls{0};
     std::atomic<std::uint64_t> pages_mapped{0};
     std::atomic<std::uint64_t> pages_unmapped{0};
+    std::atomic<std::uint64_t> page_mappings_failed{0};
     std::atomic<std::uint64_t> fence_waits_expired{0};
     std::atomic<std::uint64_t> card_writes_done{0};
     std::atomic<std::uint64_t> card_writes_skipped{0};
     std::atomic<std::uint64_t> objects_created[static_cast<unsigned>(Kind::count)] = {};
 };
 Counters& counters();
+
+// Quien pone páginas en el rango de la tarjeta (lt::graphics::set_page_mapper); nulo si
+// nadie.
+using PageMapperRoutine = bool (*)(std::uint64_t to, std::uint64_t from, std::uint64_t bytes);
+PageMapperRoutine page_mapper();
 
 // Entrega al juego un objeto recién creado, del que pasa a ser dueño. `T` empieza por
 // su `Object`.

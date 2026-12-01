@@ -186,11 +186,18 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
     return true;
 }
 
-bool CardMemory::copy(std::uint64_t address, std::uint64_t size, Place& out)
+bool CardMemory::copy(std::uint64_t address, std::uint64_t size, Place& out, std::uint64_t multiple)
 {
     void* mapped = nullptr;
-    if (address == 0 || size == 0 || !take(size, out, mapped) ||
-        !copy_guarded(mapped, reinterpret_cast<const void*>(address), static_cast<std::size_t>(size))) {
+    if (address == 0 || size == 0 || multiple == 0 || !take(size + multiple, out, mapped)) {
+        ++views_unreadable_;
+        return false;
+    }
+    const std::uint64_t skip = (multiple - out.offset % multiple) % multiple;
+    out.offset += skip;
+    out.address += skip;
+    if (!copy_guarded(static_cast<std::uint8_t*>(mapped) + skip, reinterpret_cast<const void*>(address),
+            static_cast<std::size_t>(size))) {
         ++views_unreadable_;
         return false;
     }

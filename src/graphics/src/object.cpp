@@ -298,6 +298,7 @@ std::vector<std::string> summary()
     line("peticiones de poner páginas en el rango de la tarjeta", all.page_mapping_calls);
     line("páginas puestas en el rango de la tarjeta", all.pages_mapped);
     line("páginas quitadas del rango de la tarjeta", all.pages_unmapped);
+    line("tramos de páginas que no se pudieron poner en el rango de la tarjeta", all.page_mappings_failed);
     line("esperas a una señal dadas por cumplidas al agotarse", all.fence_waits_expired);
     line("escrituras que haría la tarjeta, hechas al momento", all.card_writes_done);
     line("escrituras que haría la tarjeta en memoria sin acceso, no hechas", all.card_writes_skipped);
@@ -337,6 +338,20 @@ bool locate(std::uint64_t address, host::Located& out)
 }
 
 } // namespace
+
+namespace {
+std::atomic<PageMapper> g_page_mapper{nullptr};
+}
+
+void set_page_mapper(PageMapper mapper)
+{
+    g_page_mapper.store(mapper, std::memory_order_release);
+}
+
+PageMapperRoutine page_mapper()
+{
+    return g_page_mapper.load(std::memory_order_acquire);
+}
 
 void set_memory_locator(MemoryLocator locator)
 {

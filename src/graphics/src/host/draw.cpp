@@ -20,6 +20,7 @@
 #include "../descriptor.h"
 #include "../resource.h"
 #include "../resource_types.h"
+#include "samplers.h"
 
 namespace lt::graphics::host {
 
@@ -145,26 +146,29 @@ bool strides_ready(State& s)
 
 // Deshace el orden de consola de un nivel hacia filas; la memoria del juego puede no
 // estar, y entonces no se trae nada.
-bool detile_guarded(const texture::Layout* layout, const std::uint8_t* tiled, std::size_t tiled_size, std::uint32_t mip,
+// Devuelve 0 si fue bien; 1 a 3, el motivo que da el orden de memoria; 9, que la memoria
+// del juego no estaba.
+int detile_guarded(const texture::Layout* layout, const std::uint8_t* tiled, std::size_t tiled_size, std::uint32_t mip,
     std::uint32_t slice, std::uint8_t* rows, std::size_t rows_size, std::size_t row_pitch)
 {
     __try {
-        return layout->detile(tiled, tiled_size, mip, slice, rows, rows_size, row_pitch, rows_size) == texture::Error::none;
+        return static_cast<int>(layout->detile(tiled, tiled_size, mip, slice, rows, rows_size, row_pitch, rows_size));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return 9;
     }
 }
 
 // Trae a la tarjeta el contenido de una textura del juego: cada nivel se pasa del orden
 // de la consola a filas, en un búfer de paso, y de ahí a la textura. Una sola vez.
-void fill(State& s, This title, Texture& texture)
+// `first`: el primer nivel que enseña la vista. De lo que el juego carga por partes solo
+// están en memoria ese nivel y los menores (van primero, los grandes detrás), así que no
+// se lee más allá. Regla de `first_mip_for` y `read_from` en la capa de referencia.
+void fill(State& s, std::uint64_t address, const ResourceDescription& description, Texture& texture,
+    std::uint32_t first = 0)
 {
     texture.filled = true;
-    ResourceDescription description;
     texture::Texture console;
-    const std::uint64_t address = resource_address(title);
-    if (address == 0 || !resource_describe(title, description) || !console_texture(description, console) ||
-        console.planes.empty()) {
+    if (address == 0 || !console_texture(description, console) || console.planes.empty()) {
         note(s, "textura sin contenido que traer (sin memoria o sin orden conocido)");
         return;
     }
@@ -177,9 +181,18 @@ void fill(State& s, This title, Texture& texture)
     transition(s, texture.resource.Get(), texture.state, D3D12_RESOURCE_STATE_COPY_DEST);
     const std::uint8_t* tiled = reinterpret_cast<const std::uint8_t*>(address + plane.offset);
     const std::uint32_t mips = texture.mips < layout.mips.size() ? texture.mips : static_cast<std::uint32_t>(layout.mips.size());
+    // Los niveles más pequeños comparten un bloque y se leen juntos; y si los grandes no
+    // van detrás de los pequeños (varias capas), se lee la textura entera.
+    std::uint32_t base = 0;
+    if (first != 0 && layout.slices == 1 && mips != 0) {
+        base = first < layout.first_tail_mip ? first : layout.first_tail_mip;
+        base = base < mips - 1 ? base : mips - 1;
+        base = layout.bytes_from(base) < layout.size ? base : 0;
+    }
+    const std::size_t held = static_cast<std::size_t>(layout.bytes_from(base));
     std::uint64_t brought = 0;
     for (std::uint32_t layer = 0; layer < texture.depth_or_layers; ++layer) {
-        for (std::uint32_t mip = 0; mip < mips; ++mip) {
+        for (std::uint32_t mip = base; mip < mips; ++mip) {
             const texture::Mip& level = layout.mips[mip];
             const std::size_t row_bytes = std::size_t{level.width} * layout.desc.element_bytes;
             const std::size_t row_pitch = (row_bytes + 255) & ~std::size_t{255};
@@ -190,9 +203,25 @@ void fill(State& s, This title, Texture& texture)
                 note(s, "nivel de textura sin sitio de paso");
                 continue;
             }
-            if (!detile_guarded(&layout, tiled, static_cast<std::size_t>(layout.size), mip, layer,
-                    static_cast<std::uint8_t*>(mapped), rows_size, row_pitch)) {
-                note(s, "nivel de textura ilegible en la memoria del juego");
+            const int failed = detile_guarded(&layout, tiled, held, mip, layer,
+                static_cast<std::uint8_t*>(mapped), rows_size, row_pitch);
+            if (failed != 0) {
+                static const char* const why[] = {"", "nivel de textura que el orden de memoria da por inválido",
+                    "nivel de textura con un orden de memoria sin escribir", "nivel de textura al que le falta memoria"};
+                note(s, failed == 9 ? "nivel de textura ilegible en la memoria del juego" : why[failed < 4 ? failed : 1]);
+                static int shown = 0;
+                if (shown++ < 6) {
+                    std::printf("diagnóstico: nivel %u capa %u falla (%d): dimensión %u, %llu x %u x %u, %u niveles, formato %u, "
+                                "disposición %#x, indicadores %#x; orden: %zu niveles, %u capas, %llu bytes\n",
+                        mip, layer, failed, description.dimension, static_cast<unsigned long long>(description.width),
+                        description.height, description.depth_or_array_size, description.mip_levels, description.format,
+                        description.layout, description.flags, layout.mips.size(), layout.slices,
+                        static_cast<unsigned long long>(layout.size));
+                    MEMORY_BASIC_INFORMATION info{};
+                    VirtualQuery(tiled, &info, sizeof(info));
+                    std::printf("diagnóstico:   en %p: estado %#lx, protección %#lx, tipo %#lx, tramo de %zu bytes\n",
+                        static_cast<const void*>(tiled), info.State, info.Protect, info.Type, info.RegionSize);
+                }
                 continue;
             }
             D3D12_TEXTURE_COPY_LOCATION from{};
@@ -221,10 +250,67 @@ void fill(State& s, This title, Texture& texture)
 Texture* texture_with_contents(State& s, This title)
 {
     Texture* texture = texture_for(s, title);
-    if (texture != nullptr && !texture->target && !texture->depth && !texture->filled) {
-        fill(s, title, *texture);
+    ResourceDescription description;
+    if (texture != nullptr && !texture->target && !texture->depth && !texture->filled && resource_describe(title, description)) {
+        fill(s, resource_address(title), description, *texture);
     }
     return texture;
+}
+
+// Una vista de lectura de búfer sobre los bytes del juego que empiezan en `address`.
+// Falso si no se pudo poner (queda una vista nula).
+bool put_buffer_view(State& s, std::uint32_t index, std::uint64_t address, std::uint64_t size,
+    D3D12_SHADER_RESOURCE_VIEW_DESC view)
+{
+    const bool raw = (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
+    texture::Format format;
+    const std::uint64_t stride = view.Buffer.StructureByteStride != 0 ? view.Buffer.StructureByteStride
+                                 : raw ? 4
+                                 : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
+                                                                                                       : 0;
+    // Lo que la vista alcanza a leer manda sobre el tamaño que diga el recurso.
+    const std::uint64_t reach = (view.Buffer.FirstElement + view.Buffer.NumElements) * stride;
+    if (reach != 0) {
+        size = reach;
+    }
+    Place place;
+    bool readable = stride != 0 && size != 0 && size <= (std::uint64_t{1} << 30) && s.memory.view(address, size, place);
+    if (readable && place.offset % stride != 0) {
+        // En su sitio no cae en un múltiplo de su elemento: por copia, que sí.
+        readable = s.memory.copy(address, size, place, stride);
+    }
+    if (!readable) {
+        null_view(s, index);
+        note(s, "vista de lectura de un búfer sin memoria legible o sin paso");
+        return false;
+    }
+    view.Buffer.FirstElement += place.offset / stride;
+    s.device->CreateShaderResourceView(place.buffer, &view, at(s.views, index, s.view_step));
+    ++s.draw_notes[place.in_place ? "vistas de búfer puestas, en su sitio" : "vistas de búfer puestas, por copia"];
+    if (s.strides_mapped != nullptr && index < strides_count) {
+        s.strides_mapped[index] = view.Buffer.StructureByteStride;
+    }
+    if (!place.in_place) {
+        s.view_serial[index] = 0;
+    }
+    return true;
+}
+
+// Una vista de lectura sobre la pareja de una textura.
+void put_texture_view(State& s, std::uint32_t index, Texture& texture, This key, bool described,
+    D3D12_SHADER_RESOURCE_VIEW_DESC view)
+{
+    if (described) {
+        view.Format = read_format(view.Format == DXGI_FORMAT_UNKNOWN ? texture.format : view.Format);
+    } else {
+        view = D3D12_SHADER_RESOURCE_VIEW_DESC{};
+        view.Format = read_format(texture.format);
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture2D.MipLevels = texture.mips;
+    }
+    s.device->CreateShaderResourceView(texture.resource.Get(), &view, at(s.views, index, s.view_step));
+    s.view_texture[index] = key;
 }
 
 // Pone en la posición `index` del espejo la vista del juego `slot`.
@@ -276,33 +362,12 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         if (description.dimension == resource_dimension::buffer) {
             std::uint8_t* data = nullptr;
             std::uint64_t size = 0;
-            Place place;
-            if (!described || !resource_bytes(resource, data, size) ||
-                !s.memory.view(reinterpret_cast<std::uint64_t>(data), size, place)) {
+            if (!described || !resource_bytes(resource, data, size)) {
                 null_view(s, index);
                 note(s, "vista de lectura de un búfer sin descripción o sin memoria");
                 return;
             }
-            const bool raw = (view.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
-            texture::Format format;
-            const std::uint64_t stride = view.Buffer.StructureByteStride != 0 ? view.Buffer.StructureByteStride
-                                         : raw ? 4
-                                         : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
-                                                                                                               : 0;
-            if (stride == 0 || place.offset % stride != 0) {
-                null_view(s, index);
-                note(s, "vista de lectura de un búfer que no cae en un múltiplo de su paso");
-                return;
-            }
-            view.Buffer.FirstElement += place.offset / stride;
-            s.device->CreateShaderResourceView(place.buffer, &view, handle);
-            ++s.draw_notes[place.in_place ? "vistas de búfer puestas, en su sitio" : "vistas de búfer puestas, por copia"];
-            if (s.strides_mapped != nullptr && index < strides_count) {
-                s.strides_mapped[index] = view.Buffer.StructureByteStride;
-            }
-            if (!place.in_place) {
-                s.view_serial[index] = 0;
-            }
+            put_buffer_view(s, index, reinterpret_cast<std::uint64_t>(data), size, view);
             return;
         }
         Texture* texture = texture_with_contents(s, resource);
@@ -311,24 +376,59 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
             note(s, "vista de lectura de una textura sin pareja (forma que aún no se crea)");
             return;
         }
-        if (described) {
-            view.Format = read_format(view.Format == DXGI_FORMAT_UNKNOWN ? texture->format : view.Format);
-            s.device->CreateShaderResourceView(texture->resource.Get(), &view, handle);
-        } else {
-            view.Format = read_format(texture->format);
-            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            view.Texture2D.MipLevels = texture->mips;
-            s.device->CreateShaderResourceView(texture->resource.Get(), &view, handle);
-        }
-        s.view_texture[index] = resource;
+        put_texture_view(s, index, *texture, resource, described, view);
         ++s.draw_notes[texture->target || texture->depth ? "vistas de textura puestas, sobre un destino de dibujo"
                                                          : "vistas de textura puestas, sobre una textura del juego"];
         return;
     }
+    if (slot.kind == view_kind::placed_shader && described && detail.placed) {
+        // Memoria que el juego ha colocado él mismo, sin objeto recurso: su descripción
+        // de recurso y la de la vista vienen con la vista, y la dirección en el hueco.
+        ResourceDescription description;
+        std::memcpy(&description, detail.placed_resource, sizeof(description));
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        std::memcpy(&view, detail.description, sizeof(view));
+        view.Format = pc_format(static_cast<std::uint32_t>(view.Format));
+        if (description.dimension == resource_dimension::buffer) {
+            if (put_buffer_view(s, index, slot.subject, description.width, view)) {
+                ++s.draw_notes["vistas sobre un búfer colocado por el juego, puestas"];
+            }
+            return;
+        }
+        // Una textura: su pareja lleva por clave la dirección. Si en esa dirección
+        // había otra de otra forma, se sustituye; el contenido se trae cada vez que el
+        // juego crea la vista de nuevo, que es cuando lo ha cambiado.
+        const This key = reinterpret_cast<This>(slot.subject);
+        const auto old = s.textures.find(key);
+        if (old != s.textures.end() &&
+            (old->second.width != description.width || old->second.height != description.height ||
+                old->second.format != pc_format(description.format))) {
+            flush(s);
+            s.texture_bytes -= old->second.bytes;
+            s.textures.erase(old);
+        }
+        Texture* texture = texture_described(s, key, description);
+        if (texture == nullptr || texture->target || texture->depth) {
+            null_view(s, index);
+            note(s, "vista sobre una textura colocada por el juego de una forma que aún no se crea");
+            return;
+        }
+        // El primer nivel de la vista (su quinta palabra), en las vistas 2D y en las de
+        // lista de una sola capa.
+        std::uint32_t words[10];
+        std::memcpy(words, detail.description, sizeof(words));
+        const bool single = description.dimension == resource_dimension::texture_2d && description.depth_or_array_size <= 1;
+        const std::uint32_t first = words[1] == D3D12_SRV_DIMENSION_TEXTURE2D || (words[1] == D3D12_SRV_DIMENSION_TEXTURE2DARRAY && single)
+                                        ? (words[4] < 15 ? words[4] : 15)
+                                        : 0;
+        fill(s, slot.subject, description, *texture, first);
+        put_texture_view(s, index, *texture, key, true, view);
+        ++s.draw_notes["vistas sobre una textura colocada por el juego, puestas"];
+        return;
+    }
     null_view(s, index);
     note(s, slot.kind == view_kind::unordered ? "vista de escritura, todavía sin poner"
-                                              : "vista sobre memoria colocada por el juego, todavía sin poner");
+                                              : "vista sobre memoria colocada por el juego, de escritura o sin descripción");
 }
 
 // Las vistas de una tabla del juego, puestas en el espejo. Devuelve la posición de su
@@ -374,16 +474,24 @@ std::uint32_t sync_table(State& s, Binding& binding, const BindingSide& side, st
             if (!read_sampler(handle + std::uint64_t{index - first} * 16, serial, console) || s.sampler_serial[index] == serial) {
                 continue;
             }
-            // Todavía no se lee la descripción del juego: uno corriente en su lugar.
+            // Con la descripción que dio el juego, de consola (27 palabras) o de PC (13).
             D3D12_SAMPLER_DESC sampler{};
-            sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            sampler.MaxLOD = D3D12_FLOAT32_MAX;
-            sampler.MaxAnisotropy = 1;
-            sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            ViewDetail detail;
+            std::uint32_t words[27] = {};
+            if (view_detail(serial, detail) && (detail.description_bytes == 108 || detail.description_bytes == 52)) {
+                std::memcpy(words, detail.description, detail.description_bytes);
+                sampler = detail.description_bytes == 108 ? console_sampler(words) : plain_sampler(words);
+                ++s.draw_notes["muestreadores del juego puestos"];
+            } else {
+                sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+                sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+                sampler.MaxLOD = D3D12_FLOAT32_MAX;
+                sampler.MaxAnisotropy = 1;
+                sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+                note(s, "muestreador sin descripción: uno por omisión (lineal, repetido)");
+            }
             s.device->CreateSampler(&sampler, at(s.samplers, index, s.sampler_step));
             s.sampler_serial[index] = serial;
-            note(s, "muestreador puesto por omisión (lineal, repetido)");
         }
         return offset;
     }

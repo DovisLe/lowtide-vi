@@ -653,6 +653,48 @@ BOOL WINAPI own_VirtualFree(void* address, std::size_t size, DWORD kind)
 
 } // namespace
 
+bool memory_alias(std::uint64_t to, std::uint64_t from, std::uint64_t bytes)
+{
+    if (to % page_bytes != 0 || from % page_bytes != 0 || bytes % page_bytes != 0 || bytes == 0) {
+        return false;
+    }
+    State& memory = state();
+    memory.calls.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t count = static_cast<std::size_t>(bytes / page_bytes);
+    const std::lock_guard<std::mutex> lock(memory.mutex);
+    // Qué página física hay en cada dirección de origen, antes de tocar el destino (los
+    // dos tramos pueden solaparse).
+    std::vector<Slice> slices(from != 0 ? count : 0);
+    for (std::size_t index = 0; index < slices.size(); ++index) {
+        const std::uintptr_t at = static_cast<std::uintptr_t>(from) + index * page_bytes;
+        auto next = memory.views.upper_bound(at);
+        if (next == memory.views.begin()) {
+            return false;
+        }
+        const auto found = std::prev(next);
+        if (at >= found->first + found->second.size) {
+            return false;
+        }
+        slices[index] = found->second.slice;
+        slices[index].index += (at - found->first) / page_bytes;
+    }
+    unmap_range(memory, static_cast<std::uintptr_t>(to), static_cast<std::size_t>(bytes));
+    // Una vista por cada tramo de páginas seguidas de una misma sección.
+    std::size_t index = 0;
+    while (index < slices.size()) {
+        std::size_t run = 1;
+        while (index + run < slices.size() && slices[index + run].section == slices[index].section &&
+            slices[index + run].index == slices[index].index + run) {
+            ++run;
+        }
+        if (!map_run(memory, static_cast<std::uintptr_t>(to) + index * page_bytes, run * page_bytes, slices[index])) {
+            return false;
+        }
+        index += run;
+    }
+    return true;
+}
+
 bool memory_locate(std::uint64_t address, MemoryPlace& out)
 {
     State& memory = state();

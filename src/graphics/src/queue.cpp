@@ -123,22 +123,46 @@ void WINAPI describe(This self, QueueDescription* out)
     }
 }
 
-// El juego pone páginas de su almacén en direcciones del rango de la tarjeta. Aquí solo
-// se cuenta: ese rango no tiene memoria detrás.
-HRESULT WINAPI copy_page_mappings(This, std::uint32_t count, const PageBatch* batches, std::uint64_t,
-    std::uint32_t, std::uint32_t)
+// El juego pone páginas de su almacén (`pool`, memoria donde ya mostró páginas físicas)
+// en direcciones del rango de la tarjeta: así coloca lo que carga por partes. Se hace al
+// momento, con la tarjeta ya al día: todo lo enviado antes ha terminado. Si nadie
+// reparte la memoria (el dispositivo solo escucha), se cuenta y nada más. Forma de la
+// llamada, de `crates/victory-gpu/src/queue.rs` de la capa de referencia.
+HRESULT WINAPI copy_page_mappings(This, std::uint32_t count, const PageBatch* batches, std::uint64_t pool,
+    std::uint32_t pool_pages, std::uint32_t)
 {
     tally(Kind::queue, 29);
     Counters& all = counters();
     all.page_mapping_calls.fetch_add(1, std::memory_order_relaxed);
+    const PageMapperRoutine map = page_mapper();
+    if (map != nullptr) {
+        host::finish();
+    }
+    constexpr std::uint64_t page = 64 << 10;
     for (std::uint32_t batch = 0; batches != nullptr && batch < count; ++batch) {
+        std::uint64_t at = batches[batch].destination;
         for (std::uint32_t index = 0; batches[batch].ranges != nullptr && index < batches[batch].count; ++index) {
             const PageRange& range = batches[batch].ranges[index];
-            if (range.kind <= 1) {
+            const std::uint64_t bytes = std::uint64_t{range.count} * page;
+            const std::uint64_t source = pool + std::uint64_t{range.start} * page;
+            bool done = true;
+            if (range.kind == 0) {
                 all.pages_mapped.fetch_add(range.count, std::memory_order_relaxed);
+                done = map == nullptr || (std::uint64_t{range.start} + range.count <= pool_pages && map(at, source, bytes));
+            } else if (range.kind == 1) {
+                // La misma página del almacén en cada una de las de destino.
+                all.pages_mapped.fetch_add(range.count, std::memory_order_relaxed);
+                for (std::uint32_t one = 0; map != nullptr && one < range.count; ++one) {
+                    done = range.start < pool_pages && map(at + one * page, source, page) && done;
+                }
             } else if (range.kind == 2) {
                 all.pages_unmapped.fetch_add(range.count, std::memory_order_relaxed);
+                done = map == nullptr || map(at, 0, bytes);
             }
+            if (!done) {
+                all.page_mappings_failed.fetch_add(1, std::memory_order_relaxed);
+            }
+            at += bytes;
         }
     }
     return S_OK;

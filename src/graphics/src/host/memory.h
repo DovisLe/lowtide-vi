@@ -55,7 +55,9 @@ public:
     // Lo mismo, pero siempre por copia: para lo que Direct3D de PC no admite en su
     // sitio (las constantes tienen que empezar en un múltiplo de 256 y el juego, que
     // viene de una consola sin esa regla, las pone donde quiere).
-    bool copy(std::uint64_t address, std::uint64_t size, Place& out);
+    // `multiple`: la copia empieza en un múltiplo de ese número de bytes dentro de su
+    // búfer (lo que pide una vista de elementos de ese tamaño).
+    bool copy(std::uint64_t address, std::uint64_t size, Place& out, std::uint64_t multiple = 1);
     // Sitio pasajero para bytes nuestros (tablas auxiliares, constantes compuestas).
     bool scratch(std::uint64_t size, Place& out, void*& mapped);
     // La tarjeta ha terminado todo lo enviado: las copias pasajeras se pueden reutilizar.

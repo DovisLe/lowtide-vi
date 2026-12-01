@@ -219,6 +219,26 @@ void test_physical()
     LT_CHECK(!memory_locate(reinterpret_cast<std::uint64_t>(window) + 4 * page, place)); // marcador sin páginas
     LT_CHECK(!memory_locate(0x1000, place));
 
+    // Lo que se ve en una dirección, visto también en otra: es lo que pide el juego
+    // cuando manda a la tarjeta poner páginas de su almacén en el rango de la tarjeta.
+    std::uint8_t* card = window + 5 * page;
+    const std::uint64_t card_address = reinterpret_cast<std::uint64_t>(card);
+    const std::uint64_t window_address = reinterpret_cast<std::uint64_t>(window);
+    LT_CHECK(memory_alias(card_address, window_address + page, 2 * page));
+    LT_CHECK(card[0] == 0x11 && card[page] == 0x12);
+    card[7] = 0x66;
+    LT_CHECK(window[page + 7] == 0x66); // la misma memoria
+    LT_CHECK(memory_locate(card_address, place));
+    LT_CHECK_EQ(place.offset, std::uint64_t{page});
+    LT_CHECK_EQ(place.run, std::uint64_t{2 * page});
+    // Un origen sin páginas no cambia nada; y sin origen, se quitan.
+    LT_CHECK(!memory_alias(card_address, window_address + 4 * page, page));
+    LT_CHECK(card[0] == 0x11);
+    LT_CHECK(!memory_alias(card_address + 1, window_address, page));
+    LT_CHECK(memory_alias(card_address, 0, 2 * page));
+    LT_CHECK(!memory_locate(card_address, place));
+    window[page + 7] = 0x11;
+
     // Las mismas páginas en otra dirección: es la misma memoria.
     std::uint8_t* alias = window + 8 * page;
     const std::size_t swapped[2] = {numbers[2], numbers[1]};

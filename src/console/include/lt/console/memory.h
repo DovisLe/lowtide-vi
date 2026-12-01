@@ -96,6 +96,13 @@ struct MemoryPlace {
 // Falso si en esa dirección no hay páginas físicas mostradas.
 bool memory_locate(std::uint64_t address, MemoryPlace& out);
 
+// Hace que `[to, to + bytes)` muestre las mismas páginas físicas que `[from, from + bytes)`,
+// en lugar de lo que mostrara; con `from` 0, las quita. Es lo que pide el juego cuando
+// manda a la tarjeta poner páginas de su almacén en el rango de direcciones de la
+// tarjeta: en la consola son la misma memoria vista en dos sitios. Falso si alguna
+// página de origen no es memoria física mostrada, o si Windows se niega.
+bool memory_alias(std::uint64_t to, std::uint64_t from, std::uint64_t bytes);
+
 // El reparto general de la consola, para quien crea memoria en nombre del juego (el lado
 // gráfico): pasa por las rutinas del juego si las tiene, como en la consola.
 void* memory_allocate(std::size_t size, std::uint64_t attributes);

@@ -576,6 +576,8 @@ int command_run(const RunOptions& options)
             out.openable = place.openable;
             return true;
         });
+        // Y pone de verdad las páginas que el juego manda al rango de la tarjeta.
+        graphics::set_page_mapper(&console::memory_alias);
         if (!graphics::start_host(graphics::HostOptions{}, error)) {
             std::fprintf(stderr, "lowtide: tarjeta: %s\n", error.c_str());
             return exit_failed;
