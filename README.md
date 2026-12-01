@@ -1,20 +1,75 @@
 # Lowtide VI
 
-Proyecto propio en C++ para ejecutar en Windows un juego de consola x64.
+A from-scratch C++ layer for running an x64 console game on Windows, focused on one
+thing: **replacing the graphics side with code written for PC Direct3D 12**, instead of
+imitating the console underneath the game.
 
-Estado: **fases 1, 2 y 4 terminadas** (ver `docs/DISENO.md`, sección 12). Hay base de
-funciones con su herramienta, telemetría, gestor de ganchos, cargador, título de prueba
-y guardián del repositorio. `lowtide load` carga un juego, enlaza sus importaciones y
-se para ahí; `lowtide run` le da además el control y cuenta hasta dónde llega.
+It is **not a fork** of any existing project. It is work in progress, it is full of
+bugs, and it may never get to a playable state. Nothing here is a promise.
 
-## Compilar
+[Versión en español](README.es.md)
 
-Hace falta CMake 3.25 o posterior, Visual Studio con el compilador de C++ para x64 y
-Git para Windows (su `sh` ejecuta el guardián).
+## Why
 
-La primera vez que se configura hace falta conexión: CMake descarga Zydis, el
-desensamblador, en una versión fijada. Queda en la carpeta de compilación, no en el
-repositorio.
+A console has one memory shared by the CPU and the GPU. A PC does not. Layers that make
+the game believe it is still on a console end up copying data between RAM and VRAM every
+frame to keep up the illusion, and that is where much of the memory use and frame time
+goes.
+
+The idea here is different: the game runs natively, and the parts that talk to the
+graphics hardware are answered by a device written for PC. The rule is that every piece
+of data lives in RAM or on the GPU, never in both.
+
+## Where it stands
+
+What works today, on an RTX 2080 SUPER (8 GB), i9-9900, 32 GB RAM:
+
+- Loads the game with its own loader and gives it control.
+- Answers what the game asks of the console: memory, files, disc reads (including
+  BCPack textures), input, audio (silent), platform runtime.
+- A graphics device of its own. The game finishes creating it and submits its frames.
+- A real Direct3D 12 device underneath: the game's draw calls are executed on the GPU
+  and the two planes it presents (scene and UI) are composited into its window.
+- The GPU reads the game's buffers **in place**, in the game's own memory, with no
+  copies, when they live in page lots (`OpenExistingHeapFromFileMapping`).
+- Several of the engine's graphics functions replaced by ours and checked against the
+  originals, call by call, on the first screens.
+
+What you actually see: **the first menu screens**. That is all.
+
+What is broken or missing:
+
+- Dynamic text is not drawn (views over memory the game places itself).
+- Samplers are placeholders.
+- The console's rectangle primitive is drawn as a single triangle.
+- Compute dispatches and mesh shaders are not executed.
+- Buffers that are not in page lots are still copied every frame.
+- It does not reach the game world.
+- No shader translator of its own: see below.
+
+## What you need to run it (and what is not here)
+
+This repository contains **no game files**, no bytes of the game's executable, no
+decompiled code, no keys and no file listings. See [NOTICE.md](NOTICE.md). You bring your
+own copy of the game.
+
+It also needs data that is specific to one build of the game or that belongs to other
+projects, read at run time from a `local/` folder that git ignores:
+
+- **Translated shaders.** Lowtide does not translate shaders. It reads a cache of
+  already translated ones produced with the translator of the Whiplash project, and
+  needs the fingerprint that cache was written with (`shaders.tsv`).
+- **BCPack tables** (`bcpack-tables.bin`), as used by the cool_fox project.
+- **Per-build data** for the engine replacements (`port.tsv` and the function names
+  database built with the `lt` tool).
+
+Without those it will load the game and stop early. This is a development tree, not a
+release.
+
+## Build
+
+CMake 3.25 or later, Visual Studio with the x64 C++ compiler, and Git for Windows.
+The first configure downloads Zydis (the disassembler) at a pinned version.
 
 ```powershell
 cmake -S . -B build
@@ -24,98 +79,65 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-## Probar
-
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Son veinte pruebas. La del guardián tarda cerca de un minuto porque hace intentos de
-commit reales en un repositorio desechable.
-
-## Activar el guardián
-
-Una vez por copia del repositorio. A partir de ahí, `git commit` rechaza lo que
-`NOTICE.md` prohíbe:
+## Run
 
 ```powershell
-git config core.hooksPath tools/guard/hooks
+build\Release\lowtide.exe run <game executable> --seconds 120 --draw
 ```
 
-## La herramienta `lt`
-
-Trabaja sobre la carpeta `local/`, que git ignora: lo que guarda depende de la copia
-del ejecutable que tenga cada uno.
-
-```powershell
-.\build\tools\lt\Release\lt.exe scan <ruta del ejecutable>
-```
-
-```powershell
-.\build\tools\lt\Release\lt.exe info
-```
-
-| Orden | Qué hace |
+| Option | What it does |
 |---|---|
-| `lt scan <ejecutable>` | Analiza el ejecutable y guarda su base de funciones. |
-| `lt info` | Resumen de la base: funciones, importaciones, nombres. |
-| `lt sym <dirección o nombre>...` | Traduce direcciones a nombres y nombres a direcciones. |
-| `lt names import <fichero>` | Incorpora una lista de nombres y sella cada uno con la huella de su función. |
-| `lt names check` | Comprueba que cada nombre sigue apuntando al mismo código. |
-| `lt names list` | Lista los nombres. |
+| `--seconds <n>` | How long the game is left running before the report. |
+| `--draw` | Puts the real GPU under the graphics device. Without it the device only listens and counts. |
+| `--port verify` / `--port replace` | Runs our versions of the engine's graphics functions next to the originals and compares, or replaces them. |
+| `--keys "<s>:<key>,..."` | Scripted key presses for the keyboard gamepad. |
+| `--console s` / `x` | Which console the game is told it runs on. |
 
-La lista que se importa tiene una función por línea, separada por tabuladores:
-dirección, nombre, evidencia (`leido`, `medido` o `deducido`) y una nota opcional.
+Environment: `LOWTIDE_D3D_DEBUG=1` turns on the Direct3D debug layer and prints its
+messages in the report; `LOWTIDE_SHOTS=<n>` saves a PNG of the window every n frames.
 
-## El anfitrión `lowtide`
+When the run ends it prints a report: where the game was, what it asked for, how many
+draws were executed, and how much game memory was read in place versus copied.
 
-```powershell
-build\Release\lowtide.exe load <ejecutable del juego>
-```
+## Layout
 
-Prepara una copia del ejecutable en la carpeta local, deja que Windows la cargue,
-reescribe las instrucciones que este procesador no tiene, enlaza cada importación a su
-pasarela y cuenta cómo queda todo: qué va a Windows, qué a las bibliotecas del juego y
-qué funciones no tienen todavía a nadie detrás. No llama al punto de entrada.
-
-| Opción | Para qué |
+| Path | Contents |
 |---|---|
-| `--local <carpeta>` | Carpeta local (por defecto `LOWTIDE_LOCAL`, o `./local`). |
-| `--verify` | Comprueba la huella de todas las funciones, no una muestra. Tarda un minuto. |
-| `--denied` | Lista una por una las importaciones sin nadie detrás. |
-| `--no-rewrite` | No reescribe las instrucciones de consola. |
+| `src/loader/` | Loader: prepared copy, instruction rewriting, import rules and gateways |
+| `src/console/` | What the game asks of the console |
+| `src/graphics/` | The graphics device the game receives, and the GPU side under `host/` |
+| `src/port/` | Engine functions replaced by ours; per-build data comes from `local/` |
+| `src/titledb/`, `tools/lt/` | Function database and its tool |
+| `src/hook/` | Code zone and hook manager |
+| `tools/guard/` | Repository guard: refuses commits with what `NOTICE.md` forbids |
+| `docs/DISENO.md` | Design notes and log (Spanish) |
 
-```powershell
-build\Release\lowtide.exe run <ejecutable del juego>
-```
+Most comments and the design document are in Spanish.
 
-Hace lo mismo y después le da el control al juego. Cuando se para, dice por qué, dónde
-y qué funciones importadas había llamado. `--seconds <n>` fija cuánto se le deja correr
-(30 por defecto); `--keep-going` anota las funciones sin implementar, les devuelve cero
-y sigue, para ver de una pasada qué pide el arranque. Hoy el juego real se para en la
-punto en que pide el dispositivo gráfico, con sus datos ya abiertos y su ventana creada.
+## Credits
 
-Las reglas de importación propias de un juego van en `imports.tsv`, dentro de su
-carpeta local: biblioteca, símbolo (`*` para todos) y clase (`propia`, `windows`,
-`juego` o `denegada`), separados por tabuladores.
+Lowtide VI stands on what other people found out first. It is written from scratch, but
+not from nothing:
 
-## Estructura
+- **cool_fox** (a Victory fork, GPL-3.0-or-later): what the game expects of each console
+  function and graphics method was read there. The BCPack decoder
+  (`src/console/src/bcpack.cpp`) is a port of its Rust implementation, and the console
+  texture memory layout (`src/graphics/src/texture_layout.*`) reached this project
+  through it.
+- **Whiplash** (a Victory fork): its shader translator produces the translated shaders
+  this project runs, and the binding contract of those shaders and the cache format were
+  read in its source.
+- **Victory** and **Leonida**, the projects those come from.
+- **Xbox2Windows** (R0Y00, MIT), consulted as a reference.
+- **AMD addrlib**, as distributed in Mesa (MIT): the texture addressing algorithm.
+- **Zydis** (MIT): disassembler, fetched by CMake.
 
-| Ruta | Contenido |
-|---|---|
-| `src/core/` | Telemetría y configuración (`lt_core`) |
-| `src/titledb/` | Base de funciones (`lt_titledb`) |
-| `src/hook/` | Zona de código y gestor de ganchos (`lt_hook`), y `lt_hookscan` |
-| `src/loader/` | Cargador (`lt_loader`): copia preparada, pase de instrucciones, reglas de importación y pasarelas; `lt_instrscan` y `lt_procmodel` |
-| `src/console/` | Lo que el juego pide a la consola (`lt_console`): memoria, ficheros, lectura de disco, red sin salida y mando sin dispositivos |
-| `src/graphics/` | El dispositivo gráfico que recibe el juego (`lt_graphics`): por ahora escucha y cuenta, no dibuja |
-| `src/port/` | El port (`lt_port`): funciones del motor del juego sustituidas por las nuestras; los datos de cada versión se leen de la carpeta local |
-| `src/main.cpp`, `src/run.cpp` | El anfitrión `lowtide` |
-| `LICENSE` | GPL-3.0-or-later |
-| `tools/lt/` | Herramienta de la base de funciones |
-| `tools/guard/` | Guardián del repositorio y sus pruebas |
-| `tests/fixture/` | Título de prueba |
-| `tests/integration/` | Prueba de la herramienta sobre el título de prueba |
-| `docs/DISENO.md` | Diseño del proyecto, fases y estado |
-| `NOTICE.md` | Lo que nunca entra en el repositorio |
-| `local/` | Datos de trabajo que no se versionan (ignorada por git) |
+If something of yours is used here and not credited properly, open an issue.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
