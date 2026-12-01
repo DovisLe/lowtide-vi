@@ -73,6 +73,9 @@ const HostApi& host()
 // varios gigas de golpe y un PC ocupado no siempre puede comprometerlos.
 struct Section {
     HANDLE handle = nullptr;
+    std::uint64_t id = 0;      // su número: no se repite aunque Windows reutilice el asa
+    std::uint64_t bytes = 0;
+    bool committed = false;    // creada con su memoria ya comprometida
     std::vector<bool> used; // páginas que ya han recibido memoria
     // Una vista de la sección entera, para escribir en sus páginas aunque el juego no las
     // tenga mostradas en ningún sitio. Se crea la primera vez que hace falta.
@@ -114,6 +117,7 @@ struct State {
     std::uint64_t physical_bytes = 0;
     std::uint64_t physical_used_bytes = 0;
 
+    std::atomic<std::uint64_t> next_section{1};
     std::atomic<std::uint64_t> heap_bytes{0};
     std::atomic<std::uint64_t> heap_blocks{0};
     std::atomic<std::uint64_t> calls{0};
@@ -466,13 +470,22 @@ BOOL WINAPI XMemAllocatePhysicalPages(std::uint64_t, std::size_t* count, std::si
     }
     const std::uint64_t bytes = std::uint64_t{wanted} * page_bytes;
     auto section = std::make_shared<Section>();
-    section->handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
-        static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
+    if (memory.options.card_readable) {
+        section->handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
+            static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
+        section->committed = section->handle != nullptr;
+    }
+    if (section->handle == nullptr) {
+        section->handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
+            static_cast<DWORD>(bytes >> 32), static_cast<DWORD>(bytes), nullptr);
+    }
     if (section->handle == nullptr) {
         *count = 0;
         return FALSE;
     }
     section->used.assign(wanted, false);
+    section->bytes = bytes;
+    section->id = memory.next_section.fetch_add(1, std::memory_order_relaxed);
     std::size_t first = 0;
     {
         const std::lock_guard<std::mutex> lock(memory.mutex);
@@ -639,6 +652,38 @@ BOOL WINAPI own_VirtualFree(void* address, std::size_t size, DWORD kind)
 }
 
 } // namespace
+
+bool memory_locate(std::uint64_t address, MemoryPlace& out)
+{
+    State& memory = state();
+    const std::lock_guard<std::mutex> lock(memory.mutex);
+    auto next = memory.views.upper_bound(static_cast<std::uintptr_t>(address));
+    if (next == memory.views.begin()) {
+        return false;
+    }
+    auto found = std::prev(next);
+    if (address >= found->first + found->second.size) {
+        return false;
+    }
+    const Section& section = *found->second.slice.section;
+    out.lot = section.id;
+    out.section = section.handle;
+    out.lot_bytes = section.bytes;
+    out.openable = section.committed;
+    out.offset = std::uint64_t{found->second.slice.index} * page_bytes + (address - found->first);
+    out.run = found->first + found->second.size - address;
+    // Las vistas que siguen, si continúan el mismo lote en orden, alargan el tramo.
+    for (; next != memory.views.end(); found = next, ++next) {
+        const bool follows = next->first == found->first + found->second.size &&
+                             next->second.slice.section == found->second.slice.section &&
+                             next->second.slice.index == found->second.slice.index + found->second.size / page_bytes;
+        if (!follows) {
+            break;
+        }
+        out.run += next->second.size;
+    }
+    return true;
+}
 
 bool memory_pages_known(const std::size_t* numbers, std::size_t count)
 {

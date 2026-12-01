@@ -24,6 +24,11 @@ enum class ConsoleModel : std::uint8_t { series_s, series_x };
 
 struct MemoryOptions {
     ConsoleModel model = ConsoleModel::series_s;
+    // Los lotes de páginas físicas se crean con su memoria ya comprometida. Así un lote
+    // entero puede abrirse como memoria de la tarjeta, que entonces lee y escribe los
+    // bytes del juego donde están, sin copias (Direct3D 12 no abre un lote solo
+    // reservado). Si el PC no puede comprometer un lote, ese lote se queda reservado.
+    bool card_readable = true;
 };
 
 // Hay que llamarla antes de cargar el juego. Deja la memoria de consola como recién
@@ -78,6 +83,18 @@ std::vector<MemoryRegion> memory_regions(); // ordenadas por dirección
 bool memory_pages_known(const std::size_t* numbers, std::size_t count);
 bool memory_write_pages(const std::size_t* numbers, std::size_t count, std::size_t offset, const std::uint8_t* data,
     std::size_t length);
+
+// Dónde cae, dentro de un lote de páginas físicas, lo que el juego ve en una dirección.
+struct MemoryPlace {
+    std::uint64_t lot = 0;       // el lote, por su número (no se repite)
+    void* section = nullptr;     // su objeto de sección de Windows
+    std::uint64_t lot_bytes = 0; // lo que mide el lote entero
+    std::uint64_t offset = 0;    // dónde cae la dirección dentro del lote
+    std::uint64_t run = 0;       // bytes seguidos, desde ahí, que el juego ve en el orden del lote
+    bool openable = false;       // el lote tiene su memoria comprometida
+};
+// Falso si en esa dirección no hay páginas físicas mostradas.
+bool memory_locate(std::uint64_t address, MemoryPlace& out);
 
 // El reparto general de la consola, para quien crea memoria en nombre del juego (el lado
 // gráfico): pasa por las rutinas del juego si las tiene, como en la consola.

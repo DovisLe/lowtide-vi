@@ -208,6 +208,17 @@ void test_physical()
     LT_CHECK_EQ(totals.physical_used_bytes, std::uint64_t{4 * page});
     LT_CHECK_EQ(totals.view_bytes, std::uint64_t{4 * page});
 
+    // Dónde cae cada dirección dentro del lote: las cuatro páginas van seguidas, así que
+    // desde cualquier punto el tramo llega hasta el final de la cuarta.
+    MemoryPlace place;
+    LT_CHECK(memory_locate(reinterpret_cast<std::uint64_t>(window) + page + 100, place));
+    LT_CHECK(place.section != nullptr && place.lot != 0 && place.openable);
+    LT_CHECK_EQ(place.lot_bytes, std::uint64_t{8 * page});
+    LT_CHECK_EQ(place.offset, std::uint64_t{page + 100});
+    LT_CHECK_EQ(place.run, std::uint64_t{3 * page - 100});
+    LT_CHECK(!memory_locate(reinterpret_cast<std::uint64_t>(window) + 4 * page, place)); // marcador sin páginas
+    LT_CHECK(!memory_locate(0x1000, place));
+
     // Las mismas páginas en otra dirección: es la misma memoria.
     std::uint8_t* alias = window + 8 * page;
     const std::size_t swapped[2] = {numbers[2], numbers[1]};
@@ -217,6 +228,12 @@ void test_physical()
     LT_CHECK(window[2 * page + 5] == 0x77);
     totals = memory_totals();
     LT_CHECK_EQ(totals.physical_used_bytes, std::uint64_t{4 * page}); // ninguna página nueva
+    // En el alias las páginas van en otro orden que en el lote: el tramo es de una sola.
+    const std::uint64_t first_lot = place.lot;
+    LT_CHECK(memory_locate(reinterpret_cast<std::uint64_t>(alias) + 8, place));
+    LT_CHECK_EQ(place.lot, first_lot);
+    LT_CHECK_EQ(place.offset, std::uint64_t{2 * page + 8});
+    LT_CHECK_EQ(place.run, std::uint64_t{page - 8});
 
     // Quitar una página de en medio deja las vecinas como estaban.
     LT_CHECK(map(window + page, 1, nullptr) == window + page);
