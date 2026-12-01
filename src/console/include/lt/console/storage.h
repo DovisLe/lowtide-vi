@@ -21,6 +21,9 @@ struct StorageOptions {
     // La carpeta del juego. Los ficheros se abren desde aquí y solo para leer.
     std::filesystem::path root;
     unsigned workers = 0; // 0: según los núcleos del equipo
+    // Las tablas del formato de texturas empaquetadas (BCPack), fuera del repositorio
+    // (ver bcpack.h). Vacío o un fichero que no vale: esas peticiones fallan, y se dice.
+    std::filesystem::path bcpack_tables;
 };
 
 // Antes de cargar el juego. Cierra lo que hubiera de una carga anterior.
@@ -43,6 +46,12 @@ StorageTotals storage_totals();
 // Para una persona: ficheros abiertos o no encontrados, peticiones fallidas y funciones
 // de estos objetos que el juego ha llamado y todavía no existen. Sin repetir.
 std::vector<std::string> storage_notes();
+
+// Carga (o quita, con una ruta vacía) las tablas de BCPack. Falso si no valen.
+bool storage_use_bcpack_tables(const std::filesystem::path& file);
+
+// Si hay tablas de BCPack cargadas; si no, `why` dice por qué.
+bool storage_bcpack_ready(std::string& why);
 
 // Dónde busca la capa un fichero que el juego nombra así.
 std::filesystem::path storage_resolve(const std::wstring& title_path);

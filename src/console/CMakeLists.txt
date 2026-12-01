@@ -14,6 +14,7 @@ endif()
 # Lo que el juego pide a la consola, escrito para Windows.
 add_library(lt_console STATIC
     include/lt/console/audio.h
+    include/lt/console/bcpack.h
     include/lt/console/files.h
     include/lt/console/inflate.h
     include/lt/console/input.h
@@ -24,6 +25,7 @@ add_library(lt_console STATIC
     include/lt/console/storage.h
     include/lt/console/system.h
     src/audio.cpp
+    src/bcpack.cpp
     src/files.cpp
     src/inflate.cpp
     src/input.cpp
@@ -115,3 +117,22 @@ endif()
 add_test(NAME lt_console_runtime_tests
     COMMAND lt_console_runtime_tests ${CMAKE_CURRENT_BINARY_DIR}/runtime-tests)
 set_tests_properties(lt_console_runtime_tests PROPERTIES TIMEOUT 120)
+
+# BCPack con tablas hechas en la prueba. Si se da LT_BCPACK_TABLES (la ruta del fichero de
+# tablas de verdad, que no está en el repositorio), también lo lee; si no, se lo salta.
+set(LT_BCPACK_TABLES "" CACHE FILEPATH "Fichero de tablas de BCPack para las pruebas (opcional)")
+add_executable(lt_bcpack_tests
+    tests/bcpack_tests.cpp)
+target_link_libraries(lt_bcpack_tests PRIVATE lt_console)
+target_include_directories(lt_bcpack_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests)
+target_compile_definitions(lt_bcpack_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(lt_bcpack_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+if(LT_BCPACK_TABLES)
+    add_test(NAME lt_bcpack_tests COMMAND lt_bcpack_tests ${LT_BCPACK_TABLES})
+else()
+    add_test(NAME lt_bcpack_tests COMMAND lt_bcpack_tests)
+endif()
+set_tests_properties(lt_bcpack_tests PROPERTIES TIMEOUT 120)

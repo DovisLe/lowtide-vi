@@ -13,6 +13,7 @@
 
 #include <windows.h>
 
+#include "lt/console/bcpack.h"
 #include "lt/console/files.h"
 #include "lt/console/inflate.h"
 #include "lt/console/memory.h"
@@ -89,6 +90,20 @@ struct Shared {
     std::atomic<std::uint64_t> bytes_written{0};
     std::atomic<std::uint64_t> queue_count{0};
 };
+
+// Las tablas de BCPack, cargadas al reiniciar; vacías con su motivo si no las hay.
+std::shared_ptr<const bcpack::Tables> g_bcpack;
+std::string g_bcpack_why = "no se ha dicho dónde están las tablas de BCPack";
+std::atomic<unsigned long long> g_bcpack_requests{0};
+std::atomic<unsigned long long> g_bcpack_bytes{0};
+std::mutex g_bcpack_mutex;
+
+std::shared_ptr<const bcpack::Tables> bcpack_tables(std::string& why)
+{
+    const std::lock_guard<std::mutex> lock(g_bcpack_mutex);
+    why = g_bcpack_why;
+    return g_bcpack;
+}
 
 Shared& shared()
 {
@@ -271,12 +286,19 @@ HRESULT execute(const Request& request)
     if (request.source == nullptr || request.destination == nullptr) {
         return E_INVALIDARG;
     }
-    if ((request.options & option_bcpack) != 0) {
-        note("petición de textura empaquetada (BCPack), sin escribir todavía");
-        return E_NOTIMPL;
+    // Bits 1 a 4: el formato BC de unos datos empaquetados en BCPack (0: ninguno).
+    const int bc = static_cast<int>((request.options & option_bcpack) >> 1);
+    std::shared_ptr<const bcpack::Tables> tables;
+    if (bc != 0) {
+        std::string why;
+        tables = bcpack_tables(why);
+        if (!tables) {
+            note("petición de textura empaquetada (BCPack) sin poder hacerse: " + why);
+            return E_NOTIMPL;
+        }
     }
     const bool direct = (request.options & option_page_destination) == 0;
-    if ((request.options & option_zlib) == 0) {
+    if ((request.options & (option_zlib | option_bcpack)) == 0) {
         if (request.source_size > request.destination_size) {
             return E_INVALIDARG;
         }
@@ -309,9 +331,33 @@ HRESULT execute(const Request& request)
         }
         source = packed;
     }
+    // El orden de la consola: primero zlib, luego BCPack.
+    std::vector<std::uint8_t> inflated;
+    if (bc != 0 && (request.options & option_zlib) != 0) {
+        inflated.resize(request.intermediate_size);
+        const std::ptrdiff_t got = inflate_zlib(source, inflated);
+        if (got < 0) {
+            return invalid_data;
+        }
+        inflated.resize(static_cast<std::size_t>(got));
+        source = inflated;
+    }
+    const auto transform = [&](std::span<std::uint8_t> out) -> std::ptrdiff_t {
+        if (bc == 0) {
+            return inflate_zlib(source, out);
+        }
+        std::string why;
+        if (!bcpack::decode(bc, source, out, *tables, why)) {
+            note("textura empaquetada (BCPack) que no se pudo deshacer: " + why);
+            return -1;
+        }
+        g_bcpack_requests.fetch_add(1, std::memory_order_relaxed);
+        g_bcpack_bytes.fetch_add(out.size(), std::memory_order_relaxed);
+        return static_cast<std::ptrdiff_t>(out.size());
+    };
     std::ptrdiff_t produced = -1;
     if (direct) {
-        produced = inflate_zlib(source, std::span(static_cast<std::uint8_t*>(request.destination), request.destination_size));
+        produced = transform(std::span(static_cast<std::uint8_t*>(request.destination), request.destination_size));
         if (produced < 0) {
             return invalid_data;
         }
@@ -319,7 +365,7 @@ HRESULT execute(const Request& request)
         return S_OK;
     }
     std::vector<std::uint8_t> data(request.destination_size);
-    produced = inflate_zlib(source, data);
+    produced = transform(data);
     if (produced < 0) {
         return invalid_data;
     }
@@ -636,6 +682,25 @@ void storage_reset(const StorageOptions& options)
     state.bytes_read = 0;
     state.bytes_written = 0;
     state.queue_count = 0;
+    storage_use_bcpack_tables(options.bcpack_tables);
+}
+
+bool storage_use_bcpack_tables(const std::filesystem::path& file)
+{
+    std::string why;
+    std::unique_ptr<bcpack::Tables> loaded = file.empty() ? nullptr : bcpack::load_tables(file, why);
+    const std::lock_guard<std::mutex> tables_lock(g_bcpack_mutex);
+    const bool ready = loaded != nullptr;
+    g_bcpack = std::move(loaded);
+    g_bcpack_why = file.empty() ? "no se ha dicho dónde están las tablas de BCPack" : why + " (" + file.filename().string() + ")";
+    g_bcpack_requests = 0;
+    g_bcpack_bytes = 0;
+    return ready;
+}
+
+bool storage_bcpack_ready(std::string& why)
+{
+    return bcpack_tables(why) != nullptr;
 }
 
 std::vector<loader::OwnExport> storage_exports()
@@ -659,9 +724,16 @@ StorageTotals storage_totals()
 
 std::vector<std::string> storage_notes()
 {
+    std::string why;
+    const bool ready = bcpack_tables(why) != nullptr;
+    char line[200];
+    std::snprintf(line, sizeof(line), "texturas empaquetadas (BCPack): %llu deshechas, %.1f MiB",
+        g_bcpack_requests.load(), static_cast<double>(g_bcpack_bytes.load()) / (1024.0 * 1024.0));
+    std::vector<std::string> notes{ready ? std::string(line) : "texturas empaquetadas (BCPack): sin tablas, " + why};
     Shared& state = shared();
     const std::lock_guard<std::mutex> lock(state.mutex);
-    return state.notes;
+    notes.insert(notes.end(), state.notes.begin(), state.notes.end());
+    return notes;
 }
 
 std::filesystem::path storage_resolve(const std::wstring& title_path)

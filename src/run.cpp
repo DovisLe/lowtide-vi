@@ -536,6 +536,15 @@ int command_run(const RunOptions& options)
     runtime_options.saves_folder = files.write_root / "guardados";
     runtime_options.series_x = options.series_x;
     console::runtime_reset(runtime_options);
+    // Las tablas de las texturas empaquetadas: no están en el repositorio, sino en la
+    // carpeta local del juego (ver bcpack.h).
+    if (console::storage_use_bcpack_tables(title->folder() / "bcpack-tables.bin")) {
+        std::printf("texturas empaquetadas (BCPack): tablas cargadas\n");
+    } else {
+        std::string why;
+        console::storage_bcpack_ready(why);
+        std::printf("aviso: las texturas empaquetadas (BCPack) van a fallar: %s\n", why.c_str());
+    }
     if (!install_title_tls(module, tls_reserve(), error)) {
         std::fprintf(stderr, "lowtide: %s\n", error.c_str());
         return exit_failed;
@@ -553,6 +562,11 @@ int command_run(const RunOptions& options)
             return exit_failed;
         }
         std::printf("tarjeta: lo que el juego borra y presenta va a su ventana; los dibujos, todavía no\n");
+    }
+    if (std::string why; graphics::use_shader_cache(title->folder() / "shaders.tsv", why)) {
+        std::printf("sombreadores: se buscan ya traducidos en la caché que describe shaders.tsv\n");
+    } else {
+        std::printf("sombreadores: sin caché de traducciones (%s)\n", why.c_str());
     }
     if (options.port != 0) {
         port::Options port_options;

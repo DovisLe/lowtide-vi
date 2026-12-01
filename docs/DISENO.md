@@ -555,6 +555,29 @@ su licencia y pasa a dibujar el doble por fotograma, pero no carga el mundo. Sus
 peticiones de lectura fallidas son todas texturas empaquetadas en BCPack, que no está
 escrito.
 
+### Fase 5, paso 9: texturas empaquetadas (BCPack)
+
+El hardware de lectura de la consola deshace, además de zlib, BCPack: un empaquetado sin
+pérdida de bloques BC1 y BC3 a BC7 (rANS en 12 o 16 carriles entrelazados, con
+referencias a bloques anteriores y a un diccionario por formato). `src/console/src/bcpack.cpp`
+lo descomprime, traducido de la capa de referencia (`victory-formats/src/bcpack.rs`), y
+`storage.cpp` lo usa como ella: los bits 1 a 4 de las opciones de la petición dan el
+formato BC; con zlib a la vez, primero se infla (al tamaño intermedio de la petición) y
+luego se desempaqueta; el destino puede ser una dirección o una lista de páginas.
+
+Las tablas del formato (modelos, rangos, códigos de control de BC7 y diccionarios; 77.982
+bytes) **no están en el repositorio**. Se leen al arrancar de
+`local/<id>/bcpack-tables.bin`, el fichero que la capa de referencia lleva junto a su
+`bcpack.rs` (se copia de ahí a mano, una vez). Al leerlo se comprueba como allí: tamaño
+exacto, ningún cubo vacío y cada uno de los 128 modelos cubriendo justo 65536; un fichero
+que no cumple se rechaza. Sin él `lowtide run` lo avisa al arrancar y en la línea del
+disco, y las peticiones empaquetadas siguen fallando con ese motivo.
+
+La prueba `lt_bcpack_tests` usa tablas y flujos hechos por ella misma (bloques BC4 con y
+sin referencias, BC7 en modo 6, trozos largos, todos los formatos de carriles, entradas
+dañadas y ruido); con `-DLT_BCPACK_TABLES=<fichero>` además lee las tablas de verdad, y
+sin él se las salta.
+
 ### El port: funciones del motor sustituidas por las nuestras
 
 `src/port` (`lt_port`) es donde una función del motor del juego pasa a ser nuestra. El

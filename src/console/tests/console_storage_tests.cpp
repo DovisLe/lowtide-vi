@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -352,6 +353,22 @@ void test_storage(const fs::path& work)
         missing_noted = missing_noted || lt_test::contains(line, "casilla 3");
     }
     LT_CHECK(opened && missing_noted);
+
+    // Sin tablas de BCPack (o con un fichero que no vale) se dice por qué, en el informe.
+    std::string why;
+    LT_CHECK(!storage_use_bcpack_tables(work / "no-existe.bin"));
+    LT_CHECK(!storage_bcpack_ready(why) && lt_test::contains(why, "no-existe.bin"));
+    {
+        std::ofstream wrong(work / "tablas-cortas.bin", std::ios::binary);
+        wrong << "corto";
+    }
+    LT_CHECK(!storage_use_bcpack_tables(work / "tablas-cortas.bin"));
+    LT_CHECK(!storage_bcpack_ready(why) && lt_test::contains(why, "tamaño"));
+    bool reported = false;
+    for (const std::string& line : storage_notes()) {
+        reported = reported || lt_test::contains(line, "BCPack): sin tablas");
+    }
+    LT_CHECK(reported);
     storage_reset(StorageOptions{});
     memory_reset();
 }
