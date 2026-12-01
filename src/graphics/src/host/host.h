@@ -59,6 +59,7 @@ enum class OpKind : std::uint32_t {
     draw,           // datos = vértices, instancias, primer vértice, primera instancia
     draw_indexed,   // datos = índices, instancias, primer índice, vértice base, primera instancia
     dispatch,       // datos = x, y, z
+    upscale,        // ampliar una imagen: de `b` (recurso) a `resource`; datos = ancho y alto dibujados, ancho y alto de salida
 };
 
 // Un montón de descriptores del juego: dónde empieza su memoria y qué guarda.

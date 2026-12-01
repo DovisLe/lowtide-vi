@@ -301,7 +301,10 @@ void put_texture_view(State& s, std::uint32_t index, Texture& texture, This key,
     D3D12_SHADER_RESOURCE_VIEW_DESC view)
 {
     if (described) {
-        view.Format = read_format(view.Format == DXGI_FORMAT_UNKNOWN ? texture.format : view.Format);
+        // En un destino de dibujo, el formato de la vista pasa por las mismas
+        // sustituciones que el de la textura (los de 16 bits de la consola).
+        const DXGI_FORMAT asked = texture.target ? target_format(view.Format) : view.Format;
+        view.Format = read_format(asked == DXGI_FORMAT_UNKNOWN ? texture.format : asked);
     } else {
         view = D3D12_SHADER_RESOURCE_VIEW_DESC{};
         view.Format = read_format(texture.format);
@@ -928,6 +931,38 @@ void apply(State& s, Binding& binding, const Recording& recording, const Op& op)
     case OpKind::dispatch:
         ++s.dispatches;
         break;
+    case OpKind::upscale: {
+        // La ampliación que el juego pide a su reescalador: por ahora, la parte dibujada
+        // de la imagen pequeña estirada al destino.
+        std::uint32_t sizes[4] = {};
+        std::memcpy(sizes, data, op.data_bytes < sizeof(sizes) ? op.data_bytes : sizeof(sizes));
+        Texture* from = texture_for(s, reinterpret_cast<This>(op.b));
+        Texture* to = texture_for(s, op.resource);
+        if (from == nullptr || from->width == 0 || from->height == 0) {
+            note(s, "ampliación sin hacer: la imagen de origen no tiene pareja en la tarjeta");
+            break;
+        }
+        if (to == nullptr) {
+            ResourceDescription wanted{};
+            static int shown = 0;
+            if (resource_describe(op.resource, wanted) && shown++ < 3) {
+                std::printf("diagnóstico: destino de la ampliación sin pareja: dimensión %u, %llu x %u x %u, %u niveles, formato %u, "
+                            "indicadores %#x\n",
+                    wanted.dimension, static_cast<unsigned long long>(wanted.width), wanted.height, wanted.depth_or_array_size,
+                    wanted.mip_levels, wanted.format, wanted.flags);
+            }
+            note(s, "ampliación sin hacer: el destino no tiene pareja en la tarjeta");
+            break;
+        }
+        const float part_x = sizes[0] != 0 && sizes[0] < from->width ? static_cast<float>(sizes[0]) / static_cast<float>(from->width) : 1.0f;
+        const float part_y = sizes[1] != 0 && sizes[1] < from->height ? static_cast<float>(sizes[1]) / static_cast<float>(from->height) : 1.0f;
+        if (stretch(s, *from, *to, part_x, part_y)) {
+            ++s.draw_notes["ampliaciones hechas (simple, lineal)"];
+        } else {
+            note(s, "ampliación sin hacer: en el destino no se puede dibujar");
+        }
+        break;
+    }
     default:
         break;
     }

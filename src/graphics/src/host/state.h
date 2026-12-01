@@ -117,10 +117,12 @@ struct State {
     This last_presented = nullptr;
     // La mezcla de los planos presentados (compose.cpp).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> compose_root;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> compose_opaque;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> compose_blend;
+    Microsoft::WRL::ComPtr<ID3DBlob> compose_vertex;
+    Microsoft::WRL::ComPtr<ID3DBlob> compose_pixel;
+    std::map<DXGI_FORMAT, Microsoft::WRL::ComPtr<ID3D12PipelineState>> compose_plain;   // por formato de destino
+    std::map<DXGI_FORMAT, Microsoft::WRL::ComPtr<ID3D12PipelineState>> compose_blended;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> compose_heap;
-    DXGI_FORMAT compose_format = DXGI_FORMAT_UNKNOWN;
+    std::uint32_t compose_next = 0;
     bool compose_failed = false;
     std::uint64_t presents_composed = 0;
 
@@ -204,6 +206,9 @@ std::vector<std::string> draw_summary(const State& s);
 // cual y los demás mezclados por su transparencia.
 bool compose(State& s, ID3D12Resource* back, DXGI_FORMAT format, std::uint32_t width, std::uint32_t height, Texture* planes[],
     std::uint32_t count);
+// Estira a todo `to` la parte (`part_x`, `part_y`, de 0 a 1) de `from` que empieza en su
+// esquina, con filtro lineal. Falso si `to` no admite que se dibuje en él.
+bool stretch(State& s, Texture& from, Texture& to, float part_x, float part_y);
 void compose_stop(State& s);
 
 } // namespace internal

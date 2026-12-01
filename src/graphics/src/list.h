@@ -5,6 +5,10 @@
 
 namespace lt::graphics {
 
+// Si el objeto es una lista de órdenes nuestra (quien recibe una lista del juego por
+// otro camino lo comprueba antes de usarla).
+bool list_known(This list);
+
 // Apunta en la grabación de la lista una orden para la tarjeta, con sus datos.
 void list_record(This list, const host::Op& op, const void* payload = nullptr, std::size_t bytes = 0);
 

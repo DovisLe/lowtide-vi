@@ -337,15 +337,20 @@ const Table& allocator_table()
     return built;
 }
 
+const Table& list_table(bool newer)
+{
+    static const Table older_table = build_list_table(false);
+    static const Table newer_table = build_list_table(true);
+    return newer ? newer_table : older_table;
+}
+
 HRESULT new_list(std::uint32_t kind, This allocator, const Guid* asked, This* out)
 {
     if (allocator == nullptr) {
         return E_INVALIDARG;
     }
-    static const Table older = build_list_table(false);
-    static const Table newer = build_list_table(true);
     List* list = new List;
-    list->object.table = (newer_layouts() ? newer : older).data();
+    list->object.table = list_table(newer_layouts()).data();
     list->kind = kind;
     return hand_out(Kind::list, list, asked, out);
 }
@@ -359,6 +364,15 @@ struct ListDescription {
 };
 
 } // namespace
+
+bool list_known(This list)
+{
+    if (list == nullptr) {
+        return false;
+    }
+    const void* const table = reinterpret_cast<const Object*>(list)->table;
+    return table == list_table(false).data() || table == list_table(true).data();
+}
 
 void list_record(This self, const host::Op& op, const void* payload, std::size_t bytes)
 {

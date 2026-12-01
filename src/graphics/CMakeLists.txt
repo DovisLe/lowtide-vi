@@ -21,6 +21,8 @@ add_library(lt_graphics STATIC
     src/display.cpp
     src/display.h
     src/fence.cpp
+    src/fidelityfx.cpp
+    src/fidelityfx.h
     src/host/blake3.cpp
     src/host/blake3.h
     src/host/compose.cpp

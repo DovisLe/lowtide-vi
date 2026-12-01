@@ -189,7 +189,9 @@ Texture* texture_described(State& s, This title, const ResourceDescription& desc
     desc.Height = description.height;
     desc.DepthOrArraySize = description.depth_or_array_size == 0 ? 1 : description.depth_or_array_size;
     desc.MipLevels = description.mip_levels == 0 ? 1 : description.mip_levels;
-    const bool target = !depth && (description.flags & allow_render_target) != 0;
+    constexpr std::uint32_t allow_unordered_access = 4;
+    const bool unordered = !depth && (description.flags & allow_unordered_access) != 0;
+    const bool target = !depth && ((description.flags & allow_render_target) != 0 || unordered);
     desc.Format = pc_format(description.format);
     if (target) {
         desc.Format = target_format(desc.Format);
@@ -199,6 +201,9 @@ Texture* texture_described(State& s, This title, const ResourceDescription& desc
     desc.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                  : target ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
                           : D3D12_RESOURCE_FLAG_NONE;
+    if (unordered) {
+        desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     Texture made;
@@ -233,7 +238,9 @@ void clear_colour(State& s, const Op& op)
     }
     transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_RENDER_TARGET_VIEW_DESC view{};
-    view.Format = typed(op.view_format != 0 ? static_cast<DXGI_FORMAT>(op.view_format) : texture->format);
+    // El formato de la vista, pasado por las mismas sustituciones que el de la textura:
+    // la consola dibuja en formatos de 16 bits que en PC van en otro (pipelines.h).
+    view.Format = typed(op.view_format != 0 ? target_format(pc_format(op.view_format)) : texture->format);
     view.ViewDimension = texture->samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = s.view_heap->GetCPUDescriptorHandleForHeapStart();
     s.device->CreateRenderTargetView(texture->resource.Get(), &view, handle);

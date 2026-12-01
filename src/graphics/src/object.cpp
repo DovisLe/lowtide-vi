@@ -13,6 +13,7 @@
 #include "host/memory.h"
 #include "host/shaders.h"
 #include "lt/graphics/graphics.h"
+#include "fidelityfx.h"
 #include "xg.h"
 #include "pipeline.h"
 #include "root.h"
@@ -285,6 +286,9 @@ std::vector<std::string> summary()
         out.push_back(std::move(text));
     }
     for (std::string& text : pipeline_summary()) {
+        out.push_back(std::move(text));
+    }
+    for (std::string& text : fidelityfx_summary()) {
         out.push_back(std::move(text));
     }
     for (std::string& text : xg_summary()) {

@@ -15,6 +15,7 @@
 #include "list.h"
 #include "lt/graphics/graphics.h"
 #include "queue.h"
+#include "fidelityfx.h"
 #include "xg.h"
 #include "pipeline.h"
 #include "root.h"
@@ -312,6 +313,9 @@ std::vector<loader::OwnExport> graphics_exports()
 {
     std::vector<loader::OwnExport> exports = root_exports();
     for (loader::OwnExport& own : xg_exports()) {
+        exports.push_back(std::move(own));
+    }
+    for (loader::OwnExport& own : fidelityfx_exports()) {
         exports.push_back(std::move(own));
     }
     exports.push_back(
