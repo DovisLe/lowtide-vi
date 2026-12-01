@@ -1,5 +1,6 @@
 #include "memory.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -152,7 +153,16 @@ bool CardMemory::take(std::uint64_t size, Place& out, void*& mapped)
     }
 }
 
-bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
+std::uint64_t CardMemory::in_use() const
+{
+    std::uint64_t used = block_used_;
+    for (std::size_t index = 0; index < block_ && index < blocks_.size(); ++index) {
+        used += blocks_[index].size;
+    }
+    return used;
+}
+
+bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out, bool writable)
 {
     if (address == 0 || size == 0) {
         return false;
@@ -160,6 +170,28 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
     const Locator locator = g_locator.load(std::memory_order_acquire);
     Located where;
     const bool located = locator != nullptr && locator(address, where);
+    if (writable) {
+        Lot* lot = located && where.run >= size ? lot_for(where) : nullptr;
+        if (lot != nullptr && lot->writable == nullptr && !lot->writable_failed) {
+            const D3D12_RESOURCE_DESC description = buffer_description(lot->heap->GetDesc().SizeInBytes,
+                D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            lot->writable_failed = FAILED(device_->CreatePlacedResource(lot->heap.Get(), 0, &description,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&lot->writable)));
+            if (!lot->writable_failed) {
+                lot->writable_address = lot->writable->GetGPUVirtualAddress();
+            }
+        }
+        if (lot == nullptr || lot->writable == nullptr) {
+            ++writes_refused_;
+            return false;
+        }
+        out.buffer = lot->writable.Get();
+        out.offset = where.offset;
+        out.address = lot->writable_address + where.offset;
+        out.in_place = true;
+        ++views_written_;
+        return true;
+    }
     if (located && where.run >= size) {
         if (Lot* lot = lot_for(where)) {
             out.buffer = lot->buffer.Get();
@@ -170,11 +202,23 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
             bytes_in_place_ += size;
             return true;
         }
+    }
+    const std::tuple<std::uint64_t, std::uint64_t, std::uint64_t> key{address, size, 0};
+    if (const auto again = copies_.find(key); again != copies_.end()) {
+        out = again->second;
+        ++copies_reused_;
+        return true;
+    }
+    if (located && where.run >= size) {
         ++copied_not_openable_;
     } else if (located) {
         ++copied_split_;
     } else {
         ++copied_no_lot_;
+        constexpr unsigned stretch_bits = 28;
+        auto& stretch = outside_[address >> stretch_bits];
+        ++stretch.first;
+        stretch.second += size;
     }
     void* mapped = nullptr;
     if (!take(size, out, mapped) || !copy_guarded(mapped, reinterpret_cast<const void*>(address), static_cast<std::size_t>(size))) {
@@ -183,11 +227,18 @@ bool CardMemory::view(std::uint64_t address, std::uint64_t size, Place& out)
     }
     ++views_copied_;
     bytes_copied_ += size;
+    copies_.emplace(key, out);
     return true;
 }
 
 bool CardMemory::copy(std::uint64_t address, std::uint64_t size, Place& out, std::uint64_t multiple)
 {
+    const std::tuple<std::uint64_t, std::uint64_t, std::uint64_t> key{address, size, multiple};
+    if (const auto again = copies_.find(key); again != copies_.end() && multiple != 0) {
+        out = again->second;
+        ++copies_reused_;
+        return true;
+    }
     void* mapped = nullptr;
     if (address == 0 || size == 0 || multiple == 0 || !take(size + multiple, out, mapped)) {
         ++views_unreadable_;
@@ -204,6 +255,7 @@ bool CardMemory::copy(std::uint64_t address, std::uint64_t size, Place& out, std
     ++views_copied_;
     ++copied_unaligned_;
     bytes_copied_ += size;
+    copies_.emplace(key, out);
     return true;
 }
 
@@ -216,6 +268,7 @@ void CardMemory::finished()
 {
     block_ = 0;
     block_used_ = 0;
+    copies_.clear();
 }
 
 std::vector<std::string> CardMemory::summary() const
@@ -241,6 +294,27 @@ std::vector<std::string> CardMemory::summary() const
         static_cast<unsigned long long>(copied_not_openable_), static_cast<unsigned long long>(views_unreadable_),
         static_cast<unsigned long long>(block_bytes_ >> 20));
     out.emplace_back(text);
+    out.push_back("tarjeta, copias de paso ahorradas por estar ya hechas en el mismo envío: " + std::to_string(copies_reused_));
+    // Dónde está lo que más se copia por no estar en un lote.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> worst; // (bytes, tramo)
+    for (const auto& [stretch, counted] : outside_) {
+        worst.emplace_back(counted.second, stretch);
+    }
+    std::sort(worst.rbegin(), worst.rend());
+    for (std::size_t index = 0; index < worst.size() && index < 8; ++index) {
+        std::snprintf(text, sizeof(text),
+            "tarjeta, copiado por no estar en un lote, tramo de 256 MiB en %#llx: %llu veces, %llu MiB",
+            static_cast<unsigned long long>(worst[index].second << 28),
+            static_cast<unsigned long long>(outside_.at(worst[index].second).first),
+            static_cast<unsigned long long>(worst[index].first >> 20));
+        out.emplace_back(text);
+    }
+    if (views_written_ + writes_refused_ != 0) {
+        std::snprintf(text, sizeof(text),
+            "tarjeta, memoria del juego dada para escribir en su sitio: %llu veces; pedida fuera de un lote abierto y no dada: %llu",
+            static_cast<unsigned long long>(views_written_), static_cast<unsigned long long>(writes_refused_));
+        out.emplace_back(text);
+    }
     return out;
 }
 

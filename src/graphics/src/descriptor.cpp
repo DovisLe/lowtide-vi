@@ -381,6 +381,20 @@ bool depth_of(std::uint64_t handle, This& resource, std::uint32_t& view_format)
     return true;
 }
 
+bool target_ref(std::uint64_t handle, bool depth, host::TargetRef& out)
+{
+    TargetRecord record;
+    if (handle == 0 || !read_guarded(&record, handle, sizeof(record)) || record.tag != (depth ? depth_tag : target_tag) ||
+        record.resource == nullptr) {
+        return false;
+    }
+    out.resource = record.resource;
+    out.described = record.described;
+    out.view_format = record.described != 0 ? record.description[0] : 0;
+    std::memcpy(out.description, record.description, sizeof(out.description));
+    return true;
+}
+
 bool read_view(std::uint64_t slot_address, ViewSlot& out)
 {
     ViewRecord record;

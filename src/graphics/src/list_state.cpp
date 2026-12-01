@@ -177,21 +177,21 @@ void WINAPI targets(This self, std::uint32_t count, const std::uint64_t* colors,
     if (!host::active()) {
         return;
     }
-    // Qué textura mira cada asa se resuelve ahora: el juego reutiliza esos huecos.
-    host::TargetRef refs[8];
+    // Qué textura mira cada asa, y con qué vista, se resuelve ahora: el juego reutiliza
+    // esos huecos.
+    host::TargetRef refs[9];
     const std::uint32_t used = colors == nullptr ? 0 : (count < 8 ? count : 8);
     for (std::uint32_t index = 0; index < used; ++index) {
         const std::uint64_t handle = single != FALSE ? colors[0] + std::uint64_t{128} * index : colors[index];
-        if (!target_of(handle, refs[index].resource, refs[index].view_format)) {
+        if (!target_ref(handle, false, refs[index])) {
             refs[index] = host::TargetRef{};
         }
     }
     host::Op op;
     op.kind = host::OpKind::targets;
-    if (depth == nullptr || !depth_of(*depth, op.resource, op.view_format)) {
-        op.resource = nullptr;
-    }
-    list_record(self, op, refs, used * sizeof(host::TargetRef));
+    op.a = used;
+    op.b = depth != nullptr && target_ref(*depth, true, refs[used]) ? 1 : 0;
+    list_record(self, op, refs, (used + static_cast<std::uint32_t>(op.b)) * sizeof(host::TargetRef));
 }
 
 // Dos números de coma flotante (límites de profundidad, deducido).

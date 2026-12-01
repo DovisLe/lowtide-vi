@@ -1,10 +1,15 @@
 #include "host.h"
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -13,6 +18,12 @@
 #include "../resource.h"
 #include "../resource_types.h"
 #include "state.h"
+
+namespace lt::graphics::host {
+namespace {
+void stop_makers();
+}
+} // namespace lt::graphics::host
 
 namespace lt::graphics::host {
 
@@ -223,32 +234,11 @@ Texture* texture_described(State& s, This title, const ResourceDescription& desc
     made.mips = desc.MipLevels;
     made.target = target;
     made.depth = depth;
+    made.unordered = unordered;
     made.bytes = s.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
     ++s.textures_made;
     s.texture_bytes += made.bytes;
     return &s.textures.emplace(title, std::move(made)).first->second;
-}
-
-void clear_colour(State& s, const Op& op)
-{
-    Texture* texture = texture_for(s, op.resource);
-    if (texture == nullptr || !texture->target) {
-        ++s.clears_skipped;
-        return;
-    }
-    transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    D3D12_RENDER_TARGET_VIEW_DESC view{};
-    // El formato de la vista, pasado por las mismas sustituciones que el de la textura:
-    // la consola dibuja en formatos de 16 bits que en PC van en otro (pipelines.h).
-    view.Format = typed(op.view_format != 0 ? target_format(pc_format(op.view_format)) : texture->format);
-    view.ViewDimension = texture->samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
-    const D3D12_CPU_DESCRIPTOR_HANDLE handle = s.view_heap->GetCPUDescriptorHandleForHeapStart();
-    s.device->CreateRenderTargetView(texture->resource.Get(), &view, handle);
-    s.list->ClearRenderTargetView(handle, op.colour, 0, nullptr);
-    s.pending = true;
-    std::memcpy(texture->last_clear, op.colour, sizeof(texture->last_clear));
-    texture->cleared = true;
-    ++s.clears;
 }
 
 struct WindowSearch {
@@ -495,6 +485,7 @@ void stop()
         CloseHandle(s.fence_event);
     }
     s.textures.clear();
+    stop_makers();
     s.pipelines.clear();
     draw_stop(s);
     compose_stop(s);
@@ -523,34 +514,147 @@ bool active()
 
 // La operación de la tarjeta para una del juego: se crea la primera vez que una lista
 // enviada la pone. Nulo si no se pudo (el motivo queda contado).
-const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* description)
+namespace {
+
+double clock_ms()
 {
-    const auto found = s.pipelines.find(description);
-    if (found != s.pipelines.end()) {
-        return found->second.usable ? &found->second.pipeline : nullptr;
-    }
-    State::Made& made = s.pipelines[description];
-    std::string why;
-    LARGE_INTEGER before;
-    LARGE_INTEGER after;
+    LARGE_INTEGER now;
     LARGE_INTEGER rate;
-    QueryPerformanceCounter(&before);
-    made.usable = make_pipeline(s.device.Get(), *description, made.pipeline, why);
-    QueryPerformanceCounter(&after);
+    QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&rate);
-    const double ms = 1000.0 * static_cast<double>(after.QuadPart - before.QuadPart) / static_cast<double>(rate.QuadPart);
-    s.pipeline_ms += ms;
-    s.pipeline_slowest_ms = ms > s.pipeline_slowest_ms ? ms : s.pipeline_slowest_ms;
-    if (!made.usable) {
-        ++s.pipelines_failed;
-        ++s.pipeline_failures[why];
+    return 1000.0 * static_cast<double>(now.QuadPart) / static_cast<double>(rate.QuadPart);
+}
+
+// Los hilos que crean operaciones de dibujo.
+class Makers {
+public:
+    ~Makers() { stop(); }
+
+    void add(std::function<void()> job)
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (threads_.empty()) {
+            const unsigned count = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 6u);
+            for (unsigned index = 0; index < count; ++index) {
+                threads_.emplace_back([this] { run(); });
+            }
+        }
+        jobs_.push_back(std::move(job));
+        wake_.notify_one();
+    }
+
+    void stop()
+    {
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            quit_ = true;
+            jobs_.clear();
+        }
+        wake_.notify_all();
+        for (std::thread& thread : threads_) {
+            thread.join();
+        }
+        threads_.clear();
+        quit_ = false;
+    }
+
+private:
+    void run()
+    {
+        while (true) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [this] { return quit_ || !jobs_.empty(); });
+                if (quit_) {
+                    return;
+                }
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            job();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::deque<std::function<void()>> jobs_;
+    std::vector<std::thread> threads_;
+    bool quit_ = false;
+};
+
+Makers g_makers;
+
+void stop_makers()
+{
+    g_makers.stop();
+}
+
+} // namespace
+
+const HostPipeline* internal::pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound,
+    bool compute)
+{
+    // Solo las precompiladas dependen de dónde se dibuja; y las de mallas, ni de la forma.
+    std::pair<const PipelineDescription*, BoundTargets> key{description, BoundTargets{}};
+    if (description->per_targets) {
+        key.second = bound;
+        if (description->stages[stage_mesh] != nullptr) {
+            key.second.kind = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            key.second.rectangles = false;
+        }
+    }
+    auto found = s.pipelines.find(key);
+    if (found == s.pipelines.end()) {
+        const std::shared_ptr<State::Made> fresh = std::make_shared<State::Made>();
+        fresh->per_targets = description->per_targets;
+        found = s.pipelines.emplace(key, fresh).first;
+        // El hilo trabaja con su copia de la descripción: el juego puede soltar la
+        // operación mientras tanto.
+        g_makers.add([fresh, copy = *description, targets = key.second, device = s.device] {
+            const double before = clock_ms();
+            const bool usable = make_pipeline(device.Get(), copy, targets, fresh->pipeline, fresh->why);
+            fresh->ms = clock_ms() - before;
+            fresh->status.store(usable ? 1 : 2, std::memory_order_release);
+        });
+    }
+    State::Made& made = *found->second;
+    int status = made.status.load(std::memory_order_acquire);
+    double& left = compute ? s.pipeline_wait_compute_left_ms : s.pipeline_wait_left_ms;
+    if (status == 0 && left > 0) {
+        const double before = clock_ms();
+        double waited = 0;
+        while (status == 0 && waited < left) {
+            Sleep(1);
+            status = made.status.load(std::memory_order_acquire);
+            waited = clock_ms() - before;
+        }
+        left -= waited;
+        ++s.pipelines_awaited;
+        s.pipelines_awaited_ms += waited;
+    }
+    if (status == 0) {
+        ++s.draw_notes[compute ? "cálculos saltados mientras su operación se crea"
+                               : "dibujos saltados mientras su operación se crea"];
         return nullptr;
     }
-    ++s.pipelines_made;
-    s.pipelines_mesh += made.pipeline.mesh ? 1 : 0;
-    s.pipelines_compute += made.pipeline.compute ? 1 : 0;
-    s.pipelines_rectangles += made.pipeline.rectangles ? 1 : 0;
-    return &made.pipeline;
+    if (!made.counted) {
+        made.counted = true;
+        s.pipeline_ms += made.ms;
+        s.pipeline_slowest_ms = made.ms > s.pipeline_slowest_ms ? made.ms : s.pipeline_slowest_ms;
+        if (status == 1) {
+            ++s.pipelines_made;
+            s.pipelines_mesh += made.pipeline.mesh ? 1 : 0;
+            s.pipelines_compute += made.pipeline.compute ? 1 : 0;
+            s.pipelines_rectangles += made.pipeline.rectangles ? 1 : 0;
+            s.pipelines_rectangles_whole += made.pipeline.completes_rectangles ? 1 : 0;
+            s.pipelines_per_targets += made.per_targets ? 1 : 0;
+        } else {
+            ++s.pipelines_failed;
+            ++s.pipeline_failures[made.why];
+        }
+    }
+    return status == 1 ? &made.pipeline : nullptr;
 }
 
 void replay(const Recording& recording)
@@ -569,9 +673,6 @@ void replay(const Recording& recording)
             return;
         }
         switch (op.kind) {
-        case OpKind::clear_colour:
-            clear_colour(s, op);
-            break;
         case OpKind::set_pipeline:
             ++s.pipeline_sets;
             binding.pipeline = op.pipeline;
@@ -839,12 +940,16 @@ void forget_pipeline(const PipelineDescription* description)
     }
     State& s = state();
     const std::lock_guard<std::mutex> lock(s.mutex);
-    const auto found = s.pipelines.find(description);
-    if (found == s.pipelines.end()) {
+    const auto first = s.pipelines.lower_bound({description, BoundTargets{}});
+    auto last = first;
+    while (last != s.pipelines.end() && last->first.first == description) {
+        ++last;
+    }
+    if (first == last) {
         return;
     }
     flush(s); // puede haber órdenes pendientes que la usan
-    s.pipelines.erase(found);
+    s.pipelines.erase(first, last);
 }
 
 void present(This source, This overlay_title)
@@ -858,6 +963,8 @@ void present(This source, This overlay_title)
         return;
     }
     ++s.presents;
+    s.pipeline_wait_left_ms = 150;
+    s.pipeline_wait_compute_left_ms = 1000;
     s.last_presented = source;
     Texture* texture = texture_for(s, source);
     const DXGI_FORMAT format = texture != nullptr ? shown(texture->format) : DXGI_FORMAT_UNKNOWN;
@@ -1021,13 +1128,18 @@ std::vector<std::string> summary()
                   std::to_string(s.presents_composed) + " con el plano de interfaz mezclado encima; " +
                   std::to_string(s.submissions) + " envíos a la tarjeta");
     if (s.pipeline_sets != 0) {
-        char text[320];
+        char text[640];
         std::snprintf(text, sizeof(text),
-            "tarjeta, operaciones de dibujo: %llu creadas (%llu de mallas, %llu de cálculo, %llu de rectángulos) y %llu que no "
-            "se pudieron, en %.0f ms (la más lenta, %.0f ms); puestas por las listas %llu veces",
+            "tarjeta, operaciones de dibujo: %llu creadas (%llu de mallas, %llu de cálculo, %llu precompiladas, %llu de "
+            "rectángulos enteros y %llu de rectángulos a medias) y %llu que no "
+            "se pudieron, en %.0f ms de hilos aparte (la más lenta, %.0f ms; esperadas %llu veces, %.0f ms); puestas por las "
+            "listas %llu veces",
             static_cast<unsigned long long>(s.pipelines_made), static_cast<unsigned long long>(s.pipelines_mesh),
-            static_cast<unsigned long long>(s.pipelines_compute), static_cast<unsigned long long>(s.pipelines_rectangles),
+            static_cast<unsigned long long>(s.pipelines_compute), static_cast<unsigned long long>(s.pipelines_per_targets),
+            static_cast<unsigned long long>(s.pipelines_rectangles_whole),
+            static_cast<unsigned long long>(s.pipelines_rectangles),
             static_cast<unsigned long long>(s.pipelines_failed), s.pipeline_ms, s.pipeline_slowest_ms,
+            static_cast<unsigned long long>(s.pipelines_awaited), s.pipelines_awaited_ms,
             static_cast<unsigned long long>(s.pipeline_sets));
         out.emplace_back(text);
         std::size_t reasons = 0;

@@ -86,21 +86,70 @@ DXGI_FORMAT read_format(DXGI_FORMAT format)
     }
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE target_view(State& s, const Texture& texture, std::uint32_t view_format)
+// Lo que mide el nivel `mip` de algo que en el nivel 0 mide `size`.
+std::uint32_t level_size(std::uint32_t size, std::uint32_t mip)
+{
+    size >>= mip;
+    return size == 0 ? 1 : size;
+}
+
+// La vista de destino de color que pide el juego, sobre la pareja de su textura: con su
+// descripción (formato, clase, nivel y capa) si la dio. `width` y `height` reciben lo que
+// mide lo que mira.
+D3D12_CPU_DESCRIPTOR_HANDLE target_view(State& s, const Texture& texture, const TargetRef& ref, std::uint32_t* width = nullptr,
+    std::uint32_t* height = nullptr, DXGI_FORMAT* format = nullptr)
 {
     D3D12_RENDER_TARGET_VIEW_DESC view{};
-    view.Format = typed(view_format != 0 ? target_format(pc_format(view_format)) : texture.format);
-    view.ViewDimension = texture.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+    static_assert(sizeof(view) <= sizeof(ref.description));
+    std::uint32_t mip = 0;
+    if (ref.described != 0 && ref.description[1] != 0) {
+        std::memcpy(&view, ref.description, sizeof(view));
+        const DXGI_FORMAT asked = pc_format(static_cast<std::uint32_t>(view.Format));
+        view.Format = typed(asked != DXGI_FORMAT_UNKNOWN ? target_format(asked) : texture.format);
+        // El nivel va en el mismo sitio en las vistas 2D y en las de lista.
+        if (view.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
+            if (view.Texture2D.MipSlice >= texture.mips) {
+                view.Texture2D.MipSlice = 0;
+            }
+            mip = view.Texture2D.MipSlice;
+        }
+    } else {
+        view.Format = typed(texture.format);
+        view.ViewDimension = texture.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+    }
+    if (width != nullptr) {
+        *width = level_size(texture.width, mip);
+    }
+    if (height != nullptr) {
+        *height = level_size(texture.height, mip);
+    }
+    if (format != nullptr) {
+        *format = view.Format;
+    }
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = at(s.target_views, s.target_next++ % target_ring, s.target_step);
     s.device->CreateRenderTargetView(texture.resource.Get(), &view, handle);
     return handle;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE depth_view(State& s, const Texture& texture, std::uint32_t view_format)
+D3D12_CPU_DESCRIPTOR_HANDLE depth_view(State& s, const Texture& texture, const TargetRef& ref, DXGI_FORMAT* format = nullptr)
 {
     D3D12_DEPTH_STENCIL_VIEW_DESC view{};
-    view.Format = depth_view_format(view_format != 0 ? pc_format(view_format) : texture.format);
-    view.ViewDimension = texture.samples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+    static_assert(sizeof(view) <= sizeof(ref.description));
+    if (ref.described != 0 && ref.description[1] != 0) {
+        std::memcpy(&view, ref.description, sizeof(view));
+        const DXGI_FORMAT asked = pc_format(static_cast<std::uint32_t>(view.Format));
+        view.Format = depth_view_format(asked != DXGI_FORMAT_UNKNOWN ? asked : texture.format);
+        if ((view.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) &&
+            view.Texture2D.MipSlice >= texture.mips) {
+            view.Texture2D.MipSlice = 0;
+        }
+    } else {
+        view.Format = depth_view_format(texture.format);
+        view.ViewDimension = texture.samples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+    }
+    if (format != nullptr) {
+        *format = view.Format;
+    }
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = at(s.depth_views, s.depth_next++ % depth_ring, s.depth_step);
     s.device->CreateDepthStencilView(texture.resource.Get(), &view, handle);
     return handle;
@@ -305,6 +354,24 @@ void put_texture_view(State& s, std::uint32_t index, Texture& texture, This key,
         // sustituciones que el de la textura (los de 16 bits de la consola).
         const DXGI_FORMAT asked = texture.target ? target_format(view.Format) : view.Format;
         view.Format = read_format(asked == DXGI_FORMAT_UNKNOWN ? texture.format : asked);
+        // La plantilla de una textura de profundidad es su segundo plano y se lee con
+        // un formato propio; el plano dice cuál de los dos quiere la vista.
+        if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D || view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+            UINT& plane = view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D ? view.Texture2D.PlaneSlice
+                                                                               : view.Texture2DArray.PlaneSlice;
+            const bool stencil = plane == 1 || asked == DXGI_FORMAT_X24_TYPELESS_G8_UINT ||
+                                 asked == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+            const DXGI_FORMAT family = read_format(texture.format);
+            if (stencil && family == DXGI_FORMAT_R24_UNORM_X8_TYPELESS) {
+                view.Format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+                plane = 1;
+            } else if (stencil && family == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS) {
+                view.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+                plane = 1;
+            } else {
+                plane = 0;
+            }
+        }
     } else {
         view = D3D12_SHADER_RESOURCE_VIEW_DESC{};
         view.Format = read_format(texture.format);
@@ -322,6 +389,7 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
     const D3D12_CPU_DESCRIPTOR_HANDLE handle = at(s.views, index, s.view_step);
     s.view_serial[index] = slot.serial;
     s.view_texture.erase(index);
+    s.view_written.erase(index);
     if (s.strides_mapped != nullptr && index < strides_count) {
         s.strides_mapped[index] = 0;
     }
@@ -398,6 +466,16 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
             }
             return;
         }
+        // Si un recurso del juego que es destino de dibujo o de profundidad empieza en
+        // esa dirección, la vista mira su pareja: lo que la tarjeta dibujó está ahí y
+        // no en la memoria del juego. (Idea de Jacob Szczepaniak, tsssgoofy/lowtide-vi#4.)
+        for (auto& [title, twin] : s.textures) {
+            if (!twin.placed && (twin.target || twin.depth) && resource_address(title) == slot.subject) {
+                put_texture_view(s, index, twin, title, true, view);
+                ++s.draw_notes["vistas sobre memoria colocada que es un destino de dibujo, puestas sobre su pareja"];
+                return;
+            }
+        }
         // Una textura: su pareja lleva por clave la dirección. Si en esa dirección
         // había otra de otra forma, se sustituye; el contenido se trae cada vez que el
         // juego crea la vista de nuevo, que es cuando lo ha cambiado.
@@ -411,6 +489,9 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
             s.textures.erase(old);
         }
         Texture* texture = texture_described(s, key, description);
+        if (texture != nullptr) {
+            texture->placed = true;
+        }
         if (texture == nullptr || texture->target || texture->depth) {
             null_view(s, index);
             note(s, "vista sobre una textura colocada por el juego de una forma que aún no se crea");
@@ -429,9 +510,74 @@ void make_view(State& s, std::uint32_t index, const ViewSlot& slot)
         ++s.draw_notes["vistas sobre una textura colocada por el juego, puestas"];
         return;
     }
+    if (slot.kind == view_kind::unordered || (slot.kind == view_kind::placed_unordered && described && detail.placed)) {
+        // Una vista por la que la tarjeta escribe: sobre un recurso del juego o sobre
+        // memoria que el juego ha colocado él mismo.
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        if (described) {
+            std::memcpy(&view, detail.description, sizeof(view));
+            view.Format = pc_format(static_cast<std::uint32_t>(view.Format));
+        }
+        ResourceDescription description{};
+        std::uint64_t address = slot.subject;
+        const This resource = slot.kind == view_kind::unordered ? reinterpret_cast<This>(slot.subject) : nullptr;
+        if (resource != nullptr) {
+            if (!resource_describe(resource, description)) {
+                null_view(s, index);
+                note(s, "vista de escritura sin recurso");
+                return;
+            }
+            address = resource_address(resource);
+        } else {
+            std::memcpy(&description, detail.placed_resource, sizeof(description));
+        }
+        if (description.dimension == resource_dimension::buffer) {
+            // En un búfer solo vale en su sitio: una copia no devolvería nada al juego.
+            const bool raw = (view.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+            texture::Format format;
+            const std::uint64_t stride = view.Buffer.StructureByteStride != 0 ? view.Buffer.StructureByteStride
+                                         : raw ? 4
+                                         : texture::format_of(static_cast<std::uint32_t>(view.Format), format) ? format.bytes
+                                                                                                               : 0;
+            const std::uint64_t reach = (view.Buffer.FirstElement + view.Buffer.NumElements) * stride;
+            const std::uint64_t size = reach != 0 ? reach : description.width;
+            Place place;
+            if (!described || stride == 0 || size == 0 || !s.memory.view(address, size, place, true) ||
+                place.offset % stride != 0) {
+                null_view(s, index);
+                note(s, "vista de escritura de un búfer que no está en un lote abierto, sin poner");
+                return;
+            }
+            view.Buffer.FirstElement += place.offset / stride;
+            view.Buffer.CounterOffsetInBytes = 0;
+            s.device->CreateUnorderedAccessView(place.buffer, nullptr, &view, handle);
+            if (s.strides_mapped != nullptr && index < strides_count) {
+                s.strides_mapped[index] = view.Buffer.StructureByteStride;
+            }
+            ++s.draw_notes["vistas de escritura de búfer puestas, en su sitio"];
+            return;
+        }
+        Texture* texture = resource != nullptr ? texture_for(s, resource) : nullptr;
+        if (texture == nullptr || !texture->unordered) {
+            null_view(s, index);
+            note(s, "vista de escritura de una textura sin pareja en la que se pueda escribir");
+            return;
+        }
+        if (described) {
+            view.Format = typed(view.Format == DXGI_FORMAT_UNKNOWN ? texture->format : target_format(view.Format));
+        } else {
+            view = D3D12_UNORDERED_ACCESS_VIEW_DESC{};
+            view.Format = typed(texture->format);
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        }
+        s.device->CreateUnorderedAccessView(texture->resource.Get(), nullptr, &view, handle);
+        s.view_texture[index] = resource;
+        s.view_written[index] = resource;
+        ++s.draw_notes["vistas de escritura de textura puestas"];
+        return;
+    }
     null_view(s, index);
-    note(s, slot.kind == view_kind::unordered ? "vista de escritura, todavía sin poner"
-                                              : "vista sobre memoria colocada por el juego, de escritura o sin descripción");
+    note(s, "vista sobre memoria colocada por el juego sin descripción");
 }
 
 // Las vistas de una tabla del juego, puestas en el espejo. Devuelve la posición de su
@@ -520,15 +666,16 @@ std::uint32_t sync_table(State& s, Binding& binding, const BindingSide& side, st
         // este mismo dibujo la tenga de destino.
         const auto textured = s.view_texture.find(index);
         if (textured != s.view_texture.end()) {
-            bool is_target = textured->second == binding.depth;
+            bool is_target = binding.has_depth && textured->second == binding.depth.resource;
             for (std::uint32_t colour = 0; colour < binding.colours; ++colour) {
                 is_target = is_target || binding.colour[colour].resource == textured->second;
             }
             const auto found = s.textures.find(textured->second);
             if (!is_target && found != s.textures.end()) {
                 transition(s, found->second.resource.Get(), found->second.state,
-                    found->second.depth ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
-                                        : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+                    s.view_written.count(index) != 0 ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                    : found->second.depth ? D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE
+                                          : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
             }
         }
     }
@@ -546,6 +693,27 @@ bool view_open(State& s, std::uint64_t address, Place& place, bool aligned = fal
         }
     }
     return false;
+}
+
+// El búfer de escritura que recibe lo que los sombreadores apuntan para quien tradujo.
+bool sink_ready(State& s)
+{
+    if (s.sink != nullptr) {
+        return true;
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC description{};
+    description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    description.Width = 4u << 20; // las marcas mayores piden 512 KiB
+    description.Height = 1;
+    description.DepthOrArraySize = 1;
+    description.MipLevels = 1;
+    description.SampleDesc.Count = 1;
+    description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return SUCCEEDED(s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&s.sink)));
 }
 
 // Pone en la raíz de la tarjeta lo que cada etapa espera. Falso si el dibujo no se
@@ -624,60 +792,172 @@ bool bind_stages(State& s, Binding& binding, const HostPipeline& pipeline, Bindi
                 list->SetGraphicsRootShaderResourceView(parameter, address);
             }
         }
-        if (!stage.root_uavs.empty()) {
-            return note(s, "dibujo sin hacer: escribe en un búfer por raíz");
+        for (const auto& [slot, parameter] : stage.root_uavs) {
+            // Desde la 250 son de quien tradujo (marcas, fallos de página, contadores):
+            // van a un búfer propio que nadie lee. (De Jacob Szczepaniak,
+            // tsssgoofy/lowtide-vi#5.)
+            if (slot >= slot_nan) {
+                if (!sink_ready(s)) {
+                    return note(s, "dibujo sin hacer: no hay búfer para lo que apunta el traductor");
+                }
+                if (compute) {
+                    list->SetComputeRootUnorderedAccessView(parameter, s.sink->GetGPUVirtualAddress());
+                } else {
+                    list->SetGraphicsRootUnorderedAccessView(parameter, s.sink->GetGPUVirtualAddress());
+                }
+                ++s.draw_notes["búfer de escritura del traductor puesto"];
+                continue;
+            }
+            Place place;
+            if (slot >= 64 || side.arguments[slot].type != RootArgument::view ||
+                !s.memory.view(side.arguments[slot].value, 256, place, true)) {
+                return note(s, "dibujo sin hacer: escribe por raíz en memoria que no está en un lote abierto");
+            }
+            if (compute) {
+                list->SetComputeRootUnorderedAccessView(parameter, place.address);
+            } else {
+                list->SetGraphicsRootUnorderedAccessView(parameter, place.address);
+            }
         }
     }
     return true;
 }
 
-bool do_draw(State& s, Binding& binding, const std::uint32_t* arguments, bool indexed)
+constexpr std::uint64_t transient_cap = 256ull << 20;
+
+// Si los búferes de paso se llenan, se envía lo grabado y se espera a la tarjeta: así
+// se pueden volver a usar. Falso si la tarjeta ha dejado de funcionar.
+bool make_room(State& s)
+{
+    if (s.memory.in_use() > transient_cap) {
+        flush(s);
+        ++s.draw_notes["envíos adelantados por llenarse los búferes de paso"];
+    }
+    return active();
+}
+
+// La pareja del destino de profundidad, crecida si hace falta: la consola deja dibujar
+// en un color mayor que su profundidad y PC no.
+Texture* depth_for(State& s, This title, std::uint32_t width, std::uint32_t height)
+{
+    Texture* texture = texture_for(s, title);
+    if (texture == nullptr || !texture->depth || (texture->width >= width && texture->height >= height)) {
+        return texture;
+    }
+    ResourceDescription description;
+    if (!resource_describe(title, description)) {
+        return texture;
+    }
+    flush(s); // puede haber órdenes pendientes que usan la pequeña
+    if (!active()) {
+        return nullptr;
+    }
+    s.texture_bytes -= texture->bytes;
+    s.textures.erase(title);
+    description.width = description.width > width ? description.width : width;
+    description.height = description.height > height ? description.height : height;
+    ++s.draw_notes["destinos de profundidad crecidos al tamaño del de color"];
+    return texture_described(s, title, description);
+}
+
+// Lo común a un dibujo de vértices y a uno de mallas: la operación, los destinos, los
+// visores y los montones. Nulo si el dibujo no se puede hacer.
+const HostPipeline* begin_draw(State& s, Binding& binding, bool mesh)
 {
     ++s.draws;
     if (s.views == nullptr) {
-        return note(s, "dibujo sin hacer: la tarjeta no dio los montones espejo");
+        note(s, "dibujo sin hacer: la tarjeta no dio los montones espejo");
+        return nullptr;
     }
     if (binding.pipeline == nullptr) {
-        return note(s, "dibujo sin hacer: sin operación puesta");
+        note(s, "dibujo sin hacer: sin operación puesta");
+        return nullptr;
     }
-    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline);
-    if (pipeline == nullptr) {
-        return note(s, "dibujo sin hacer: su operación no se pudo crear");
+    if (!make_room(s)) {
+        return nullptr;
     }
-    if (pipeline->compute || pipeline->mesh) {
-        return note(s, "dibujo sin hacer: la operación puesta no es de vértices");
+    if (binding.pipeline->stages[stage_compute] != nullptr || (binding.pipeline->stages[stage_mesh] != nullptr) != mesh) {
+        note(s, mesh ? "dibujo de mallas sin hacer: la operación puesta no es de mallas"
+                     : "dibujo sin hacer: la operación puesta no es de vértices");
+        return nullptr;
     }
+    // Una operación precompilada se crea para los destinos con que se usa: primero se
+    // miran los destinos y después se pide la operación.
+    const bool depth_wanted = uses_depth(*binding.pipeline);
+    BoundTargets bound;
     ID3D12GraphicsCommandList* list = s.list.Get();
 
-    // Destinos.
-    D3D12_CPU_DESCRIPTOR_HANDLE colours[8];
+    // Destinos. Primero se miran todos (el de profundidad puede tener que crecer, y eso
+    // envía lo pendiente); después se ponen.
+    Texture* colour_textures[8] = {};
+    for (std::uint32_t index = 0; index < binding.colours; ++index) {
+        colour_textures[index] = binding.colour[index].resource != nullptr ? texture_for(s, binding.colour[index].resource) : nullptr;
+        if (colour_textures[index] == nullptr || !colour_textures[index]->target) {
+            note(s, "dibujo sin hacer: un destino de color sin pareja en la tarjeta");
+            return nullptr;
+        }
+    }
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE colours[8];
     for (std::uint32_t index = 0; index < binding.colours; ++index) {
-        Texture* texture = binding.colour[index].resource != nullptr ? texture_for(s, binding.colour[index].resource) : nullptr;
-        if (texture == nullptr || !texture->target) {
-            return note(s, "dibujo sin hacer: un destino de color sin pareja en la tarjeta");
-        }
-        transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        colours[index] = target_view(s, *texture, binding.colour[index].view_format);
-        width = texture->width;
-        height = texture->height;
+        std::uint32_t one_width = 0;
+        std::uint32_t one_height = 0;
+        colours[index] =
+            target_view(s, *colour_textures[index], binding.colour[index], &one_width, &one_height, &bound.colour[index]);
+        width = index == 0 || one_width < width ? one_width : width;
+        height = index == 0 || one_height < height ? one_height : height;
+    }
+    bound.colours = binding.colours;
+    if (binding.colours != 0) {
+        bound.samples = colour_textures[0]->samples;
     }
     D3D12_CPU_DESCRIPTOR_HANDLE depth{};
     bool has_depth = false;
-    if (binding.depth != nullptr) {
-        Texture* texture = texture_for(s, binding.depth);
-        if (texture == nullptr || !texture->depth) {
-            return note(s, "dibujo sin hacer: el destino de profundidad no tiene pareja en la tarjeta");
+    if (binding.has_depth) {
+        // Si la operación no prueba ni escribe profundidad, una más pequeña que el
+        // color se deja sin poner; si la usa, se hace crecer.
+        const bool grow = depth_wanted && binding.colours != 0;
+        Texture* texture = depth_for(s, binding.depth.resource, grow ? width : 0, grow ? height : 0);
+        if (!active()) {
+            return nullptr;
         }
-        transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        depth = depth_view(s, *texture, binding.depth_format);
-        has_depth = true;
-        width = width != 0 ? width : texture->width;
-        height = height != 0 ? height : texture->height;
+        if (texture != nullptr && texture->depth &&
+            (binding.colours == 0 || (texture->width >= width && texture->height >= height))) {
+            transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            depth = depth_view(s, *texture, binding.depth, &bound.depth);
+            has_depth = true;
+            width = width != 0 ? width : texture->width;
+            height = height != 0 ? height : texture->height;
+            if (binding.colours == 0) {
+                bound.samples = texture->samples;
+            }
+        } else if (depth_wanted) {
+            note(s, "dibujo sin hacer: el destino de profundidad no tiene pareja en la tarjeta");
+            return nullptr;
+        } else {
+            note(s, "destino de profundidad menor que el de color, sin poner (la operación no lo usa)");
+        }
     }
     if (binding.colours == 0 && !has_depth) {
-        return note(s, "dibujo sin hacer: sin destinos");
+        note(s, "dibujo sin hacer: sin destinos");
+        return nullptr;
+    }
+    constexpr std::uint32_t console_rectangles = 17;
+    bound.kind = binding.topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                 : binding.topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST || binding.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
+                           binding.topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ ||
+                           binding.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ
+                       ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                       : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    bound.rectangles = binding.topology == console_rectangles;
+    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline, bound);
+    if (pipeline == nullptr) {
+        note(s, "dibujo sin hacer: su operación no está (creándose o rechazada)");
+        return nullptr;
+    }
+    for (std::uint32_t index = 0; index < binding.colours; ++index) {
+        transition(s, colour_textures[index]->resource.Get(), colour_textures[index]->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     }
     list->OMSetRenderTargets(binding.colours, binding.colours != 0 ? colours : nullptr, FALSE, has_depth ? &depth : nullptr);
     if (!binding.viewports.empty()) {
@@ -699,15 +979,24 @@ bool do_draw(State& s, Binding& binding, const std::uint32_t* arguments, bool in
     list->SetDescriptorHeaps(2, heaps);
     list->SetPipelineState(pipeline->state.Get());
     list->SetGraphicsRootSignature(pipeline->root.Get());
+    return pipeline;
+}
 
+// La topología y los búferes de vértices y de índices de un dibujo de vértices.
+bool input_assembly(State& s, Binding& binding, const HostPipeline& pipeline, bool indexed)
+{
+    ID3D12GraphicsCommandList* list = s.list.Get();
     // Las topologías de la consola que PC no tiene (rectángulos de tres vértices) se
     // dibujan como triángulos: falta la mitad de cada rectángulo hasta que haya una
     // etapa que lo complete.
     D3D_PRIMITIVE_TOPOLOGY topology = static_cast<D3D_PRIMITIVE_TOPOLOGY>(binding.topology);
-    if (pipeline->rectangles || binding.topology == 0 || (binding.topology > 13 && binding.topology < 33)) {
+    if (pipeline.rectangles || pipeline.completes_rectangles || binding.topology == 0 ||
+        (binding.topology > 13 && binding.topology < 33)) {
         topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        if (pipeline->rectangles) {
-            note(s, "rectángulos de consola dibujados como triángulos");
+        if (pipeline.rectangles) {
+            note(s, "rectángulos de consola dibujados como triángulos (la mitad de cada uno)");
+        } else if (pipeline.completes_rectangles) {
+            ++s.draw_notes["rectángulos de consola dibujados enteros"];
         }
     }
     list->IASetPrimitiveTopology(topology);
@@ -734,31 +1023,232 @@ bool do_draw(State& s, Binding& binding, const std::uint32_t* arguments, bool in
         const D3D12_INDEX_BUFFER_VIEW indices{place.address, binding.index_bytes, static_cast<DXGI_FORMAT>(binding.index_format)};
         list->IASetIndexBuffer(&indices);
     }
-    if (!bind_stages(s, binding, *pipeline, binding.graphics, false)) {
+    return true;
+}
+
+bool do_draw(State& s, Binding& binding, const std::uint32_t* arguments, bool indexed)
+{
+    const HostPipeline* pipeline = begin_draw(s, binding, false);
+    if (pipeline == nullptr || !input_assembly(s, binding, *pipeline, indexed) ||
+        !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
         return false;
     }
     if (indexed) {
-        list->DrawIndexedInstanced(arguments[0], arguments[1], arguments[2], static_cast<INT>(arguments[3]), arguments[4]);
+        s.list->DrawIndexedInstanced(arguments[0], arguments[1], arguments[2], static_cast<INT>(arguments[3]), arguments[4]);
     } else {
-        list->DrawInstanced(arguments[0], arguments[1], arguments[2], arguments[3]);
+        s.list->DrawInstanced(arguments[0], arguments[1], arguments[2], arguments[3]);
     }
     s.pending = true;
     ++s.draws_done;
     return true;
 }
 
-void clear_depth(State& s, const Op& op)
+// Un dibujo de mallas: los programas del juego cuentan sus grupos solo en x.
+bool do_mesh(State& s, Binding& binding, std::uint32_t groups)
 {
-    Texture* texture = texture_for(s, op.resource);
+    if (s.mesh_list == nullptr) {
+        ++s.draws;
+        return note(s, "dibujo de mallas sin hacer: este Direct3D no los tiene");
+    }
+    const HostPipeline* pipeline = begin_draw(s, binding, true);
+    if (pipeline == nullptr || !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
+        return false;
+    }
+    s.mesh_list->DispatchMesh(groups, 1, 1);
+    s.pending = true;
+    ++s.draws_done;
+    ++s.draw_notes["dibujos de mallas hechos"];
+    return true;
+}
+
+// Lo común a un cálculo: la operación, los montones y lo que espera su sombreador.
+const HostPipeline* begin_compute(State& s, Binding& binding)
+{
+    ++s.dispatches;
+    if (s.views == nullptr || binding.pipeline == nullptr) {
+        note(s, "cálculo sin hacer: sin montones espejo o sin operación puesta");
+        return nullptr;
+    }
+    if (!make_room(s)) {
+        return nullptr;
+    }
+    const HostPipeline* pipeline = pipeline_for(s, binding.pipeline, BoundTargets{}, true);
+    if (pipeline == nullptr) {
+        note(s, "cálculo sin hacer: su operación no está (creándose o rechazada)");
+        return nullptr;
+    }
+    if (!pipeline->compute) {
+        note(s, "cálculo sin hacer: la operación puesta no es de cálculo");
+        return nullptr;
+    }
+    ID3D12GraphicsCommandList* list = s.list.Get();
+    ID3D12DescriptorHeap* heaps[2] = {s.views.Get(), s.samplers.Get()};
+    list->SetDescriptorHeaps(2, heaps);
+    list->SetPipelineState(pipeline->state.Get());
+    list->SetComputeRootSignature(pipeline->root.Get());
+    if (!bind_stages(s, binding, *pipeline, binding.compute, true)) {
+        return nullptr;
+    }
+    // Lo que escribió el cálculo anterior tiene que estar escrito antes de este.
+    D3D12_RESOURCE_BARRIER written{};
+    written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    list->ResourceBarrier(1, &written);
+    return pipeline;
+}
+
+bool do_dispatch(State& s, Binding& binding, const std::uint32_t* groups)
+{
+    if (begin_compute(s, binding) == nullptr) {
+        return false;
+    }
+    s.list->Dispatch(groups[0], groups[1], groups[2]);
+    s.pending = true;
+    ++s.dispatches_done;
+    return true;
+}
+
+// Órdenes cuyos argumentos están en memoria del juego: la tarjeta los lee donde están.
+// Los escribe casi siempre un cálculo anterior del mismo envío, así que una copia desde
+// el procesador llegaría atrasada: fuera de un lote abierto no se hacen.
+bool do_indirect(State& s, Binding& binding, const Op& op, std::uint32_t most)
+{
+    enum : std::uint32_t { draw, draw_indexed, dispatch, mesh = 10, dispatch_single = 105 };
+    const std::uint32_t kind = op.a == dispatch_single ? static_cast<std::uint32_t>(dispatch) : op.a;
+    const std::uint32_t stride = static_cast<std::uint32_t>(op.c);
+    if ((kind > dispatch && kind != mesh) || stride == 0 || most == 0) {
+        return note(s, "órdenes indirectas sin hacer: de una clase que no se conoce");
+    }
+    auto& signature = s.signatures[{kind, stride}];
+    if (signature == nullptr) {
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(kind);
+        D3D12_COMMAND_SIGNATURE_DESC description{};
+        description.ByteStride = stride;
+        description.NumArgumentDescs = 1;
+        description.pArgumentDescs = &argument;
+        if (FAILED(s.device->CreateCommandSignature(&description, nullptr, IID_PPV_ARGS(&signature)))) {
+            return note(s, "órdenes indirectas sin hacer: la tarjeta no admite su firma");
+        }
+    }
+    Place arguments;
+    if (!s.memory.view(op.b, std::uint64_t{most} * stride, arguments) || !arguments.in_place) {
+        if (kind == dispatch) {
+            ++s.dispatches;
+        } else {
+            ++s.draws;
+        }
+        return note(s, "órdenes indirectas sin hacer: sus argumentos no están en un lote abierto");
+    }
+    if (kind == dispatch) {
+        if (begin_compute(s, binding) == nullptr) {
+            return false;
+        }
+        ++s.dispatches_done;
+    } else if (kind == mesh) {
+        if (s.mesh_list == nullptr) {
+            ++s.draws;
+            return note(s, "dibujo de mallas sin hacer: este Direct3D no los tiene");
+        }
+        const HostPipeline* pipeline = begin_draw(s, binding, true);
+        if (pipeline == nullptr || !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
+            return false;
+        }
+        ++s.draws_done;
+    } else {
+        const HostPipeline* pipeline = begin_draw(s, binding, false);
+        if (pipeline == nullptr || !input_assembly(s, binding, *pipeline, kind == draw_indexed) ||
+            !bind_stages(s, binding, *pipeline, binding.graphics, false)) {
+            return false;
+        }
+        ++s.draws_done;
+    }
+    s.list->ExecuteIndirect(signature.Get(), most, arguments.buffer, arguments.offset, nullptr, 0);
+    s.pending = true;
+    ++s.draw_notes["órdenes indirectas hechas, leyendo sus argumentos en su sitio"];
+    return true;
+}
+
+// Copia de bytes entre memoria del juego, hecha por la tarjeta en su sitio.
+void copy_buffer(State& s, std::uint64_t to_address, std::uint64_t from_address, std::uint64_t bytes)
+{
+    Place to;
+    Place from;
+    if (bytes == 0 || !s.memory.view(to_address, bytes, to, true)) {
+        note(s, "copia entre búferes sin hacer: el destino no está en un lote abierto");
+        return;
+    }
+    if (!make_room(s) || !s.memory.view(from_address, bytes, from)) {
+        note(s, "copia entre búferes sin hacer: el origen no se deja leer");
+        return;
+    }
+    // El búfer de escritura del lote vive en estado de escritura por vistas: se pasa a
+    // destino de copia y vuelve.
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    transition(s, to.buffer, state, D3D12_RESOURCE_STATE_COPY_DEST);
+    s.list->CopyBufferRegion(to.buffer, to.offset, from.buffer, from.offset, bytes);
+    transition(s, to.buffer, state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    s.pending = true;
+    ++s.draw_notes["copias entre búferes hechas por la tarjeta"];
+}
+
+// Copia de un recurso entero en otro.
+void copy_resource(State& s, This to_title, This from_title)
+{
+    ResourceDescription to_description;
+    ResourceDescription from_description;
+    if (!resource_describe(to_title, to_description) || !resource_describe(from_title, from_description)) {
+        return;
+    }
+    const bool to_buffer = to_description.dimension == resource_dimension::buffer;
+    const bool from_buffer = from_description.dimension == resource_dimension::buffer;
+    if (to_buffer && from_buffer) {
+        const std::uint64_t bytes = to_description.width < from_description.width ? to_description.width : from_description.width;
+        copy_buffer(s, resource_address(to_title), resource_address(from_title), bytes);
+        return;
+    }
+    Texture* to = to_buffer ? nullptr : texture_for(s, to_title);
+    Texture* from = from_buffer ? nullptr : texture_with_contents(s, from_title);
+    if (to == nullptr || from == nullptr || to == from || to->format != from->format || to->width != from->width ||
+        to->height != from->height || to->mips != from->mips || to->depth_or_layers != from->depth_or_layers ||
+        to->samples != from->samples) {
+        note(s, "copia entre texturas sin hacer: sin pareja o de formas distintas");
+        return;
+    }
+    transition(s, from->resource.Get(), from->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(s, to->resource.Get(), to->state, D3D12_RESOURCE_STATE_COPY_DEST);
+    s.list->CopyResource(to->resource.Get(), from->resource.Get());
+    to->filled = true;
+    s.pending = true;
+    ++s.draw_notes["copias entre texturas hechas por la tarjeta"];
+}
+
+void clear_colour(State& s, const Op& op, const TargetRef& ref)
+{
+    Texture* texture = texture_for(s, ref.resource);
+    if (texture == nullptr || !texture->target || s.target_views == nullptr) {
+        ++s.clears_skipped;
+        return;
+    }
+    transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    s.list->ClearRenderTargetView(target_view(s, *texture, ref), op.colour, 0, nullptr);
+    s.pending = true;
+    std::memcpy(texture->last_clear, op.colour, sizeof(texture->last_clear));
+    texture->cleared = true;
+    ++s.clears;
+}
+
+void clear_depth(State& s, const Op& op, const TargetRef& ref)
+{
+    Texture* texture = texture_for(s, ref.resource);
     if (texture == nullptr || !texture->depth || s.depth_views == nullptr) {
         note(s, "borrado de profundidad sin pareja en la tarjeta");
         return;
     }
     transition(s, texture->resource.Get(), texture->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    const D3D12_CPU_DESCRIPTOR_HANDLE view = depth_view(s, *texture, op.view_format);
+    const D3D12_CPU_DESCRIPTOR_HANDLE view = depth_view(s, *texture, ref);
     const bool has_stencil = depth_view_format(texture->format) == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                              depth_view_format(texture->format) == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-    D3D12_CLEAR_FLAGS flags = static_cast<D3D12_CLEAR_FLAGS>(op.a & (has_stencil ? 3u : 1u));
+    const D3D12_CLEAR_FLAGS flags = static_cast<D3D12_CLEAR_FLAGS>(op.a & (has_stencil ? 3u : 1u));
     if (flags == 0) {
         return;
     }
@@ -822,6 +1312,7 @@ bool draw_start(State& s)
     s.depth_step = s.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     s.view_serial.assign(host_views, 0);
     s.sampler_serial.assign(host_samplers, 0);
+    s.list.As(&s.mesh_list); // nulo si este Direct3D no tiene dibujos de mallas
     null_view(s, null_view_slot);
     return true;
 }
@@ -837,6 +1328,10 @@ void draw_stop(State& s)
     s.view_serial.clear();
     s.sampler_serial.clear();
     s.view_texture.clear();
+    s.view_written.clear();
+    s.signatures.clear();
+    s.sink.Reset();
+    s.mesh_list.Reset();
     s.mirrored_views_start = 0;
     s.mirrored_samplers_start = 0;
 }
@@ -845,9 +1340,22 @@ void apply(State& s, Binding& binding, const Recording& recording, const Op& op)
 {
     const std::uint8_t* data = recording.data.data() + op.data_at;
     switch (op.kind) {
-    case OpKind::clear_depth:
-        clear_depth(s, op);
+    case OpKind::clear_colour:
+    case OpKind::clear_depth: {
+        TargetRef ref;
+        if (op.data_bytes >= sizeof(ref)) {
+            std::memcpy(&ref, data, sizeof(ref));
+        } else {
+            ref.resource = op.resource;
+            ref.view_format = op.view_format;
+        }
+        if (op.kind == OpKind::clear_colour) {
+            clear_colour(s, op, ref);
+        } else {
+            clear_depth(s, op, ref);
+        }
         break;
+    }
     case OpKind::heaps:
         for (std::uint32_t index = 0; index < op.data_bytes / sizeof(HeapSpan); ++index) {
             HeapSpan span;
@@ -916,10 +1424,12 @@ void apply(State& s, Binding& binding, const Recording& recording, const Op& op)
         break;
     }
     case OpKind::targets:
-        binding.colours = op.data_bytes / sizeof(TargetRef);
+        binding.colours = op.a < 8 ? op.a : 8;
         std::memcpy(binding.colour, data, binding.colours * sizeof(TargetRef));
-        binding.depth = op.resource;
-        binding.depth_format = op.view_format;
+        binding.has_depth = op.b != 0 && op.data_bytes >= (std::size_t{op.a} + 1) * sizeof(TargetRef);
+        if (binding.has_depth) {
+            std::memcpy(&binding.depth, data + std::size_t{op.a} * sizeof(TargetRef), sizeof(TargetRef));
+        }
         break;
     case OpKind::draw:
     case OpKind::draw_indexed: {
@@ -928,8 +1438,32 @@ void apply(State& s, Binding& binding, const Recording& recording, const Op& op)
         do_draw(s, binding, arguments, op.kind == OpKind::draw_indexed);
         break;
     }
-    case OpKind::dispatch:
-        ++s.dispatches;
+    case OpKind::dispatch: {
+        std::uint32_t groups[3] = {};
+        std::memcpy(groups, data, op.data_bytes < sizeof(groups) ? op.data_bytes : sizeof(groups));
+        do_dispatch(s, binding, groups);
+        break;
+    }
+    case OpKind::draw_mesh: {
+        std::uint32_t groups = 0;
+        std::memcpy(&groups, data, op.data_bytes < sizeof(groups) ? op.data_bytes : sizeof(groups));
+        do_mesh(s, binding, groups);
+        break;
+    }
+    case OpKind::indirect: {
+        std::uint32_t most = 0;
+        std::memcpy(&most, data, op.data_bytes < sizeof(most) ? op.data_bytes : sizeof(most));
+        do_indirect(s, binding, op, most);
+        break;
+    }
+    case OpKind::copy_buffer: {
+        std::uint64_t bytes = 0;
+        std::memcpy(&bytes, data, op.data_bytes < sizeof(bytes) ? op.data_bytes : sizeof(bytes));
+        copy_buffer(s, op.b, op.c, bytes);
+        break;
+    }
+    case OpKind::copy_texture:
+        copy_resource(s, op.resource, reinterpret_cast<This>(op.b));
         break;
     case OpKind::upscale: {
         // La ampliación que el juego pide a su reescalador: por ahora, la parte dibujada
@@ -975,7 +1509,8 @@ std::vector<std::string> draw_summary(const State& s)
         return out;
     }
     out.push_back("tarjeta, dibujos: " + std::to_string(s.draws_done) + " hechos de " + std::to_string(s.draws) +
-                  " pedidos; cálculos pedidos (todavía sin ejecutar): " + std::to_string(s.dispatches));
+                  " pedidos; cálculos: " + std::to_string(s.dispatches_done) + " hechos de " + std::to_string(s.dispatches) +
+                  " pedidos");
     for (const auto& [what, count] : s.draw_notes) {
         out.push_back("tarjeta, " + what + ": " + std::to_string(count));
     }

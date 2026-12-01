@@ -16,6 +16,8 @@
 
 #include <cstdint>
 #include <map>
+#include <tuple>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -51,7 +53,13 @@ public:
     void stop();
 
     // Los bytes [address, address + size) del juego. Falso si no son legibles.
-    bool view(std::uint64_t address, std::uint64_t size, Place& out);
+    // `writable`: para que la tarjeta escriba en ellos. Solo vale en su sitio (una copia
+    // no devolvería nada al juego), sobre un segundo búfer del mismo lote que está
+    // siempre en estado de escritura: así un mismo cálculo lee de una parte del lote y
+    // escribe en otra sin que un solo recurso tenga que estar en dos estados a la vez.
+    bool view(std::uint64_t address, std::uint64_t size, Place& out, bool writable = false);
+    // Bytes de búferes de paso repartidos desde la última vez que la tarjeta terminó.
+    std::uint64_t in_use() const;
     // Lo mismo, pero siempre por copia: para lo que Direct3D de PC no admite en su
     // sitio (las constantes tienen que empezar en un múltiplo de 256 y el juego, que
     // viene de una consola sin esa regla, las pone donde quiere).
@@ -70,6 +78,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Heap> heap;
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
         D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+        Microsoft::WRL::ComPtr<ID3D12Resource> writable; // el mismo lote, para escribir
+        D3D12_GPU_VIRTUAL_ADDRESS writable_address = 0;
+        bool writable_failed = false;
         bool failed = false;
     };
     struct Block {
@@ -98,6 +109,15 @@ private:
     std::uint64_t views_copied_ = 0;
     std::uint64_t bytes_copied_ = 0;
     std::uint64_t views_unreadable_ = 0;
+    std::uint64_t views_written_ = 0;
+    // Lo ya copiado desde la última vez que la tarjeta terminó: (dirección, tamaño,
+    // múltiplo) y dónde quedó. Lo que se graba se reproduce de una vez, así que una
+    // segunda copia de los mismos bytes en el mismo envío sería la misma.
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, Place> copies_;
+    std::uint64_t copies_reused_ = 0;
+    // De lo copiado por no estar en un lote: veces y bytes por tramo de 256 MiB.
+    std::map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> outside_;
+    std::uint64_t writes_refused_ = 0; // escrituras pedidas sobre memoria que no está en un lote abierto
     std::uint64_t copied_no_lot_ = 0;      // la dirección no está en ningún lote
     std::uint64_t copied_not_openable_ = 0; // el lote no se pudo abrir
     std::uint64_t copied_split_ = 0;        // en el lote, pero no va seguido

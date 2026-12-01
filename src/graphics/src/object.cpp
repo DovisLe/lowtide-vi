@@ -376,6 +376,7 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         return false;
     }
     std::string folder;
+    std::string precompiled;
     std::vector<host::Digest> translations;
     bool readable = true;
     for (std::string line; std::getline(file, line);) {
@@ -390,6 +391,8 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         const std::string value = line.substr(tab + 1);
         if (name == "cache") {
             folder = value;
+        } else if (name == "precompiled") {
+            precompiled = value;
         } else if (name == "translation") {
             host::Digest digest;
             readable = host::from_hex(value, digest) && readable;
@@ -407,6 +410,9 @@ bool use_shader_cache(const std::filesystem::path& description, std::string& err
         return false;
     }
     host::use_store(std::make_unique<host::ShaderStore>(path, std::move(translations)));
+    if (!precompiled.empty()) {
+        use_precompiled(std::filesystem::path(std::u8string(precompiled.begin(), precompiled.end())));
+    }
     return true;
 }
 

@@ -20,6 +20,8 @@
 #include "host/host.h"
 #include "lt/graphics/capture.h"
 #include "pipeline.h"
+#include "resource.h"
+#include "root.h"
 
 namespace lt::graphics {
 
@@ -180,11 +182,14 @@ void WINAPI clear_colour(This self, std::uint64_t handle, const float* colour, s
     }
     host::Op op;
     op.kind = host::OpKind::clear_colour;
-    if (!target_of(handle, op.resource, op.view_format)) {
+    host::TargetRef target;
+    if (!target_ref(handle, false, target)) {
         return;
     }
+    op.resource = target.resource;
+    op.view_format = target.view_format;
     std::memcpy(op.colour, colour, sizeof(op.colour));
-    list_record(self, op);
+    list_record(self, op, &target, sizeof(target));
 }
 
 // Borrar un destino de profundidad: (vista, qué, profundidad, plantilla, rectángulos).
@@ -197,13 +202,16 @@ void WINAPI clear_depth(This self, std::uint64_t handle, std::uint32_t flags, fl
     }
     host::Op op;
     op.kind = host::OpKind::clear_depth;
-    if (!depth_of(handle, op.resource, op.view_format)) {
+    host::TargetRef target;
+    if (!target_ref(handle, true, target)) {
         return;
     }
+    op.resource = target.resource;
+    op.view_format = target.view_format;
     op.a = flags;
     op.b = stencil;
     op.colour[0] = depth;
-    list_record(self, op);
+    list_record(self, op, &target, sizeof(target));
 }
 
 // Los montones de descriptores con los que trabajan las órdenes siguientes.
@@ -257,6 +265,140 @@ void WINAPI dispatch(This self, std::uint32_t x, std::uint32_t y, std::uint32_t 
     }
 }
 
+// El cálculo de la consola: (x, y, z, indicadores). De los indicadores, uno dice que
+// las cuentas son de hilos y no de grupos; lo usa el constructor de estructuras de
+// trazado de rayos, que aquí todavía no se atiende: se graba como un cálculo corriente.
+void WINAPI dispatch_x(This self, std::uint32_t x, std::uint32_t y, std::uint32_t z, std::uint32_t)
+{
+    tally(Kind::list, 78);
+    if (host::active()) {
+        const std::uint32_t arguments[3] = {x, y, z};
+        host::Op op;
+        op.kind = host::OpKind::dispatch;
+        list_record(self, op, arguments, sizeof(arguments));
+    }
+}
+
+// Dibujo de mallas: grupos en x (los programas del juego solo cuentan en x).
+void WINAPI dispatch_mesh(This self, std::uint32_t x, std::uint32_t, std::uint32_t)
+{
+    tally(Kind::list, 127);
+    if (host::active()) {
+        host::Op op;
+        op.kind = host::OpKind::draw_mesh;
+        list_record(self, op, &x, sizeof(x));
+    }
+}
+
+// El de la consola: (grupos, indicadores, argumentos en memoria, carga). Con los grupos
+// en memoria no se hace todavía.
+void WINAPI dispatch_mesh_x(This self, std::uint32_t x, std::uint64_t, const void* indirect, const void*)
+{
+    tally(Kind::list, 98);
+    if (host::active() && indirect == nullptr) {
+        host::Op op;
+        op.kind = host::OpKind::draw_mesh;
+        list_record(self, op, &x, sizeof(x));
+    }
+}
+
+// Órdenes cuyos argumentos están en memoria del juego: (firma, cuántas como mucho,
+// búfer de argumentos, posición, búfer de la cuenta, posición). Las firmas del juego
+// llevan un solo argumento y nunca dan búfer de cuenta. La tarjeta lee los argumentos
+// donde están.
+void WINAPI execute_indirect(This self, This signature, std::uint32_t max, This arguments, std::uint64_t offset, This count,
+    std::uint64_t)
+{
+    tally(Kind::list, 59);
+    std::uint32_t kind = 0;
+    std::uint32_t stride = 0;
+    std::uint8_t* data = nullptr;
+    std::uint64_t size = 0;
+    if (!host::active() || count != nullptr || !command_signature_of(signature, kind, stride) ||
+        !resource_bytes(arguments, data, size) || offset >= size) {
+        return;
+    }
+    host::Op op;
+    op.kind = host::OpKind::indirect;
+    op.a = kind;
+    op.b = reinterpret_cast<std::uint64_t>(data) + offset;
+    op.c = stride;
+    list_record(self, op, &max, sizeof(max));
+}
+
+// Copia entre búferes: (destino, posición, origen, posición, bytes). En memoria del
+// juego, la hace la tarjeta en su sitio y en su orden.
+void WINAPI copy_buffer_region(This self, This destination, std::uint64_t destination_offset, This source,
+    std::uint64_t source_offset, std::uint64_t bytes)
+{
+    tally(Kind::list, 15);
+    std::uint8_t* to = nullptr;
+    std::uint8_t* from = nullptr;
+    std::uint64_t to_size = 0;
+    std::uint64_t from_size = 0;
+    if (!host::active() || bytes == 0 || !resource_bytes(destination, to, to_size) || !resource_bytes(source, from, from_size) ||
+        destination_offset + bytes > to_size || source_offset + bytes > from_size) {
+        return;
+    }
+    host::Op op;
+    op.kind = host::OpKind::copy_buffer;
+    op.b = reinterpret_cast<std::uint64_t>(to) + destination_offset;
+    op.c = reinterpret_cast<std::uint64_t>(from) + source_offset;
+    list_record(self, op, &bytes, sizeof(bytes));
+}
+
+// Copia de un recurso entero en otro: (destino, origen[, indicadores]).
+void WINAPI copy_resource(This self, This destination, This source)
+{
+    tally(Kind::list, 17);
+    if (host::active() && destination != nullptr && source != nullptr && destination != source) {
+        host::Op op;
+        op.kind = host::OpKind::copy_texture;
+        op.resource = destination;
+        op.b = reinterpret_cast<std::uint64_t>(source);
+        list_record(self, op);
+    }
+}
+
+void WINAPI copy_resource_x(This self, This destination, This source, std::uint32_t)
+{
+    tally(Kind::list, 84);
+    if (host::active() && destination != nullptr && source != nullptr && destination != source) {
+        host::Op op;
+        op.kind = host::OpKind::copy_texture;
+        op.resource = destination;
+        op.b = reinterpret_cast<std::uint64_t>(source);
+        list_record(self, op);
+    }
+}
+
+// Resultados de consultas: (montón, clase, primera, cuántas, búfer, posición). No hay
+// consultas de verdad todavía: las de visibilidad dicen que todo se ve (así el juego no
+// descarta nada por ellas) y las de tiempo dan el reloj de la tarjeta.
+void WINAPI resolve_queries(This, This, std::uint32_t kind, std::uint32_t, std::uint32_t count, This buffer,
+    std::uint64_t offset)
+{
+    tally(Kind::list, 30);
+    std::uint8_t* data = nullptr;
+    std::uint64_t size = 0;
+    if (!resource_bytes(buffer, data, size)) {
+        return;
+    }
+    enum : std::uint32_t { occlusion, binary_occlusion, timestamp, statistics };
+    const std::uint64_t each = kind == statistics ? 88 : kind <= timestamp ? 8 : 16;
+    if (offset > size || std::uint64_t{count} * each > size - offset) {
+        return;
+    }
+    for (std::uint64_t index = 0; index < count; ++index) {
+        const std::uint64_t at = reinterpret_cast<std::uint64_t>(data) + offset + index * each;
+        const std::uint64_t first = kind == occlusion ? 1u << 20 : kind == binary_occlusion ? 1 : kind == timestamp ? card_clock() : 0;
+        card_write(at, first, 8);
+        for (std::uint64_t piece = 8; piece < each; piece += 8) {
+            card_write(at + piece, 0, 8);
+        }
+    }
+}
+
 // Poner una operación de dibujo. Se apunta como el resto de métodos de estado y, si hay
 // tarjeta, se graba para que la operación exista allí cuando la lista se envíe.
 void WINAPI set_pipeline(This self, This pipeline)
@@ -305,6 +447,14 @@ Table build_list_table(bool newer)
     made[12] = slot(&draw);
     made[13] = slot(&draw_indexed);
     made[14] = slot(&dispatch);
+    made[15] = slot(&copy_buffer_region);
+    made[17] = slot(&copy_resource);
+    made[30] = slot(&resolve_queries);
+    made[placed(59, newer)] = slot(&execute_indirect);
+    made[placed(78, newer)] = slot(&dispatch_x);
+    made[placed(84, newer)] = slot(&copy_resource_x);
+    made[placed(98, newer)] = slot(&dispatch_mesh_x);
+    made[placed(127, newer)] = slot(&dispatch_mesh);
     made[32] = slot(&set_heaps);
     made[51] = slot(&clear_depth);
     made[52] = slot(&clear_colour);

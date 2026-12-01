@@ -17,6 +17,8 @@ bool target_of(std::uint64_t handle, This& resource, std::uint32_t& view_format)
 
 // Lo mismo para una vista de profundidad.
 bool depth_of(std::uint64_t handle, This& resource, std::uint32_t& view_format);
+// La vista de destino entera (de color, o de profundidad con `depth`), con su descripción.
+bool target_ref(std::uint64_t handle, bool depth, host::TargetRef& out);
 
 // Lo que hay apuntado en un hueco de vistas (32 bytes de memoria del juego).
 namespace view_kind {

@@ -207,10 +207,40 @@ HRESULT WINAPI command_signature_create(This, const void* description, This, con
     if (description == nullptr) {
         return E_INVALIDARG;
     }
-    return make_kept<Kind::command_signature>(description, 24, asked, out);
+    // (bytes por orden, cuántos argumentos, su lista, nodos); de la lista se guarda el
+    // primero (clase y hasta tres campos): las del juego llevan uno solo.
+    struct Described {
+        std::uint32_t stride;
+        std::uint32_t count;
+        const std::uint32_t* arguments;
+        std::uint32_t nodes;
+    };
+    const Described& given = *static_cast<const Described*>(description);
+    std::uint32_t kept[4] = {given.stride, given.count, ~0u, 0};
+    if (given.count != 0 && given.arguments != nullptr) {
+        kept[2] = given.arguments[0];
+    }
+    return make_kept<Kind::command_signature>(kept, sizeof(kept), asked, out);
 }
 
 } // namespace
+
+bool command_signature_of(This signature, std::uint32_t& kind, std::uint32_t& stride)
+{
+    if (signature == nullptr ||
+        reinterpret_cast<const Object*>(signature)->table != kept_table<Kind::command_signature>().data()) {
+        return false;
+    }
+    const std::vector<std::uint8_t>& data = reinterpret_cast<const Kept<Kind::command_signature>*>(signature)->data;
+    if (data.size() < 16) {
+        return false;
+    }
+    std::uint32_t kept[4];
+    std::memcpy(kept, data.data(), sizeof(kept));
+    stride = kept[0];
+    kind = kept[2];
+    return kept[1] != 0;
+}
 
 const host::TitleRoot* title_root_of(This root)
 {

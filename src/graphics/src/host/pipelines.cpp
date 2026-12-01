@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include <d3dcompiler.h>
+
 namespace lt::graphics::host {
 
 namespace {
@@ -145,6 +147,96 @@ D3D12_SHADER_BYTECODE code_of(const Translated& shader)
     return D3D12_SHADER_BYTECODE{shader.code.data(), shader.code.size()};
 }
 
+// --- operaciones precompiladas: su estado sale de registros de la tarjeta de la consola ---
+
+// Dónde guarda el bloque de registros lo que hace falta.
+constexpr std::size_t reg_colour_format = 0x70;
+constexpr std::size_t reg_shader_mask = 0x78;
+constexpr std::size_t reg_depth = 0xb8;
+constexpr std::size_t reg_stencil = 0xbc;
+constexpr std::size_t reg_stencil_masks = 0xc0;
+constexpr std::size_t reg_target_mask = 0xcc;
+constexpr std::size_t reg_blend = 0xd0;
+
+std::uint32_t dword(std::span<const std::uint8_t> bytes, std::size_t at)
+{
+    std::uint32_t out = 0;
+    if (at + 4 <= bytes.size()) {
+        std::memcpy(&out, bytes.data() + at, 4);
+    }
+    return out;
+}
+
+D3D12_COMPARISON_FUNC console_compare(std::uint32_t function)
+{
+    return static_cast<D3D12_COMPARISON_FUNC>((function & 7) + 1);
+}
+
+D3D12_STENCIL_OP console_stencil(std::uint32_t operation)
+{
+    switch (operation & 0xf) {
+    case 1: return D3D12_STENCIL_OP_ZERO;
+    case 3:
+    case 4: return D3D12_STENCIL_OP_REPLACE;
+    case 5: return D3D12_STENCIL_OP_INCR_SAT;
+    case 6: return D3D12_STENCIL_OP_DECR_SAT;
+    case 7: return D3D12_STENCIL_OP_INVERT;
+    case 8: return D3D12_STENCIL_OP_INCR;
+    case 9: return D3D12_STENCIL_OP_DECR;
+    default: return D3D12_STENCIL_OP_KEEP;
+    }
+}
+
+D3D12_BLEND console_factor(std::uint32_t factor)
+{
+    switch (factor) {
+    case 0: return D3D12_BLEND_ZERO;
+    case 2: return D3D12_BLEND_SRC_COLOR;
+    case 3: return D3D12_BLEND_INV_SRC_COLOR;
+    case 4: return D3D12_BLEND_SRC_ALPHA;
+    case 5: return D3D12_BLEND_INV_SRC_ALPHA;
+    case 6: return D3D12_BLEND_DEST_ALPHA;
+    case 7: return D3D12_BLEND_INV_DEST_ALPHA;
+    case 8: return D3D12_BLEND_DEST_COLOR;
+    case 9: return D3D12_BLEND_INV_DEST_COLOR;
+    case 10: return D3D12_BLEND_SRC_ALPHA_SAT;
+    case 13:
+    case 19: return D3D12_BLEND_BLEND_FACTOR;
+    case 14:
+    case 20: return D3D12_BLEND_INV_BLEND_FACTOR;
+    case 15: return D3D12_BLEND_SRC1_COLOR;
+    case 16: return D3D12_BLEND_INV_SRC1_COLOR;
+    case 17: return D3D12_BLEND_SRC1_ALPHA;
+    case 18: return D3D12_BLEND_INV_SRC1_ALPHA;
+    default: return D3D12_BLEND_ONE;
+    }
+}
+
+D3D12_BLEND_OP console_blend(std::uint32_t function)
+{
+    switch (function) {
+    case 1: return D3D12_BLEND_OP_SUBTRACT;
+    case 2: return D3D12_BLEND_OP_MIN;
+    case 3: return D3D12_BLEND_OP_MAX;
+    case 4: return D3D12_BLEND_OP_REV_SUBTRACT;
+    default: return D3D12_BLEND_OP_ADD;
+    }
+}
+
+// Un factor de color no vale para el canal alfa: su pareja de alfa.
+D3D12_BLEND alpha_factor(D3D12_BLEND factor)
+{
+    switch (factor) {
+    case D3D12_BLEND_SRC_COLOR: return D3D12_BLEND_SRC_ALPHA;
+    case D3D12_BLEND_INV_SRC_COLOR: return D3D12_BLEND_INV_SRC_ALPHA;
+    case D3D12_BLEND_DEST_COLOR: return D3D12_BLEND_DEST_ALPHA;
+    case D3D12_BLEND_INV_DEST_COLOR: return D3D12_BLEND_INV_DEST_ALPHA;
+    case D3D12_BLEND_SRC1_COLOR: return D3D12_BLEND_SRC1_ALPHA;
+    case D3D12_BLEND_INV_SRC1_COLOR: return D3D12_BLEND_INV_SRC1_ALPHA;
+    default: return factor;
+    }
+}
+
 const char* const stage_words[stage_count] = {"vértices", "píxeles", "dominio", "casco", "geometría", "cálculo",
     "amplificación", "mallas"};
 
@@ -278,6 +370,107 @@ void GraphicsState::read(std::uint32_t kind, const std::uint8_t* piece)
     }
 }
 
+// El bloque de la disposición de vértices: una cabecera con la cuenta de elementos en
+// 0x4c y, desde 0x50, por elemento: largo del nombre (con su cero), el nombre, índice,
+// formato, ranura, posición, clase y paso.
+GraphicsState precompiled_state(std::span<const std::uint8_t> registers, std::span<const std::uint8_t> layout,
+    const BoundTargets& bound)
+{
+    GraphicsState out;
+    const std::uint32_t count = std::min<std::uint32_t>(dword(layout, 0x4c), 32);
+    std::size_t at = 0x50;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const std::size_t length = dword(layout, at);
+        const std::size_t fields = at + 4 + length;
+        if (length == 0 || length > 64 || fields + 24 > layout.size()) {
+            break;
+        }
+        InputElement element;
+        element.name.assign(reinterpret_cast<const char*>(layout.data() + at + 4), length);
+        element.name.resize(std::strlen(element.name.c_str()));
+        element.index = dword(layout, fields);
+        element.format = pc_format(dword(layout, fields + 4));
+        element.slot = dword(layout, fields + 8);
+        element.offset = dword(layout, fields + 12);
+        element.per = static_cast<D3D12_INPUT_CLASSIFICATION>(dword(layout, fields + 16));
+        element.step = dword(layout, fields + 20);
+        out.inputs.push_back(std::move(element));
+        at = fields + 24;
+    }
+
+    // Un canal se escribe si el programa de píxeles lo saca y la mezcla lo deja pasar.
+    const std::uint32_t written = dword(registers, reg_shader_mask) & dword(registers, reg_target_mask);
+    const std::uint32_t exported = dword(registers, reg_colour_format);
+    out.blend.IndependentBlendEnable = TRUE;
+    for (unsigned index = 0; index < 8; ++index) {
+        D3D12_RENDER_TARGET_BLEND_DESC& target = out.blend.RenderTarget[index];
+        const std::uint32_t control = dword(registers, reg_blend + 4 * index);
+        target.RenderTargetWriteMask = static_cast<UINT8>((written >> (4 * index)) & 0xf);
+        target.BlendEnable = (control & (1u << 30)) != 0;
+        target.SrcBlend = console_factor(control & 0x1f);
+        target.BlendOp = console_blend((control >> 5) & 7);
+        target.DestBlend = console_factor((control >> 8) & 0x1f);
+        if ((control & (1u << 29)) != 0) {
+            target.SrcBlendAlpha = console_factor((control >> 16) & 0x1f);
+            target.BlendOpAlpha = console_blend((control >> 21) & 7);
+            target.DestBlendAlpha = console_factor((control >> 24) & 0x1f);
+        } else {
+            target.SrcBlendAlpha = target.SrcBlend;
+            target.BlendOpAlpha = target.BlendOp;
+            target.DestBlendAlpha = target.DestBlend;
+        }
+        target.SrcBlendAlpha = alpha_factor(target.SrcBlendAlpha);
+        target.DestBlendAlpha = alpha_factor(target.DestBlendAlpha);
+        // Un destino al que el programa no saca nada conserva su formato y no se escribe.
+        if (((exported >> (4 * index)) & 0xf) == 0) {
+            target.RenderTargetWriteMask = 0;
+            target.BlendEnable = FALSE;
+        }
+    }
+
+    const std::uint32_t depth = dword(registers, reg_depth);
+    const std::uint32_t stencil = dword(registers, reg_stencil);
+    const std::uint32_t masks = dword(registers, reg_stencil_masks);
+    out.depth.DepthEnable = (depth & 2) != 0;
+    out.depth.DepthWriteMask = (depth & 4) != 0 ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+    out.depth.DepthFunc = console_compare(depth >> 4);
+    out.depth.StencilEnable = (depth & 1) != 0;
+    out.depth.StencilReadMask = static_cast<UINT8>(masks >> 8);
+    out.depth.StencilWriteMask = static_cast<UINT8>(masks >> 16);
+    const auto face = [](std::uint32_t function, std::uint32_t operations) {
+        return D3D12_DEPTH_STENCILOP_DESC{console_stencil(operations), console_stencil(operations >> 8),
+            console_stencil(operations >> 4), console_compare(function)};
+    };
+    out.depth.FrontFace = face(depth >> 8, stencil);
+    out.depth.BackFace = (depth & 0x80) != 0 ? face(depth >> 20, stencil >> 12) : out.depth.FrontFace;
+    // El registro que guarda el descarte de caras no está confirmado: no se descarta nada.
+    out.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+    out.topology = bound.rectangles ? topology_rectangles : static_cast<std::int32_t>(bound.kind);
+    out.targets.NumRenderTargets = std::min<std::uint32_t>(bound.colours, 8);
+    std::copy(std::begin(bound.colour), std::end(bound.colour), std::begin(out.targets.RTFormats));
+    out.depth_format = bound.depth;
+    out.samples.Count = std::max<std::uint32_t>(bound.samples, 1);
+    return out;
+}
+
+bool uses_depth(const PipelineDescription& description)
+{
+    if (description.per_targets) {
+        GraphicsState changed;
+        bool any = false;
+        for (const auto& [kind, piece] : description.overrides) {
+            if (kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL) {
+                changed.read(kind, piece.data());
+                any = true;
+            }
+        }
+        return any ? changed.depth.DepthEnable || changed.depth.StencilEnable
+                   : (dword(description.registers, reg_depth) & 3) != 0;
+    }
+    return description.state.depth_format != DXGI_FORMAT_UNKNOWN &&
+           (description.state.depth.DepthEnable || description.state.depth.StencilEnable);
+}
+
 RootLayout root_layout(const std::vector<StageShader>& stages, bool compute, bool anisotropic_point_mip)
 {
     RootLayout out;
@@ -347,7 +540,8 @@ RootLayout root_layout(const std::vector<StageShader>& stages, bool compute, boo
     return out;
 }
 
-bool make_pipeline(ID3D12Device* device, const PipelineDescription& description, HostPipeline& out, std::string& why)
+bool make_pipeline(ID3D12Device* device, const PipelineDescription& description, const BoundTargets& bound,
+    HostPipeline& out, std::string& why)
 {
     const ShaderSource* const compute = description.stages[stage_compute];
     const ShaderSource* const mesh = description.stages[stage_mesh];
@@ -381,7 +575,7 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
         if (pixel != nullptr) {
             wanted.push_back({pixel, D3D12_SHADER_VISIBILITY_PIXEL, Stage::ps});
         }
-        if (!description.has_state) {
+        if (!description.has_state && !description.per_targets) {
             why = "no se guardó su estado de dibujo";
             return false;
         }
@@ -437,24 +631,55 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
         why = "el Direct3D 12 de esta máquina no crea operaciones por piezas";
         return false;
     }
+    // Los rectángulos de consola: una etapa de geometría propia detrás del sombreador de
+    // vértices dibuja el rectángulo entero. Si no se deja escribir o la tarjeta no la
+    // admite con estos sombreadores, la operación se crea sin ella y de cada rectángulo
+    // se ve la mitad.
+    GraphicsState made_state;
+    if (description.per_targets) {
+        made_state = precompiled_state(description.registers, description.layout, bound);
+        for (const auto& [kind, piece] : description.overrides) {
+            made_state.read(kind, piece.data());
+        }
+    }
+    const GraphicsState& state = description.per_targets ? made_state : description.state;
+    const bool wants_rectangles = compute == nullptr && mesh == nullptr && state.topology == topology_rectangles;
+    ComPtr<ID3DBlob> rectangle_stage;
+    if (wants_rectangles) {
+        std::string source;
+        ComPtr<ID3DBlob> problem_text;
+        if (!rectangle_stage_source(shaders[0].code, source) ||
+            FAILED(D3DCompile(source.data(), source.size(), "rectangulos", nullptr, nullptr, "main", "gs_5_0",
+                D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &rectangle_stage, &problem_text))) {
+            rectangle_stage.Reset();
+        }
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
     Stream stream;
     stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, out.root.Get());
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     if (compute != nullptr) {
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, code_of(shaders[0]));
     } else {
-        const GraphicsState& state = description.state;
         stream.put(mesh != nullptr ? D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS : D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,
             code_of(shaders[0]));
         if (pixel != nullptr) {
             stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code_of(shaders[1]));
+        }
+        if (rectangle_stage != nullptr) {
+            stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS,
+                D3D12_SHADER_BYTECODE{rectangle_stage->GetBufferPointer(), rectangle_stage->GetBufferSize()});
         }
         D3D12_BLEND_DESC blend = state.blend;
         D3D12_RT_FORMAT_ARRAY targets = state.targets;
         host_blend(blend, targets);
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend);
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, state.sample_mask);
-        stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, state.rasterizer);
+        D3D12_RASTERIZER_DESC rasterizer = state.rasterizer;
+        if (wants_rectangles) {
+            rasterizer.CullMode = D3D12_CULL_MODE_NONE; // las dos mitades giran distinto
+        }
+        stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer);
         D3D12_DEPTH_STENCIL_DESC1 depth = state.depth;
         if (depth.DepthBoundsTestEnable) {
             D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
@@ -464,11 +689,13 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
             }
         }
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth);
+        out.depth_used = state.depth_format != DXGI_FORMAT_UNKNOWN && (depth.DepthEnable || depth.StencilEnable);
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets);
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, state.depth_format);
         stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, state.samples);
         // Los rectángulos y cuadrados de la consola se dibujan con triángulos.
-        out.rectangles = state.topology == topology_rectangles;
+        out.rectangles = wants_rectangles && rectangle_stage == nullptr;
+        out.completes_rectangles = rectangle_stage != nullptr;
         const bool console_shape = state.topology == topology_rectangles || state.topology == topology_quads;
         if (mesh != nullptr) {
             stream.put(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
@@ -487,6 +714,12 @@ bool make_pipeline(ID3D12Device* device, const PipelineDescription& description,
     }
     const D3D12_PIPELINE_STATE_STREAM_DESC stream_description = stream.description();
     result = device2->CreatePipelineState(&stream_description, IID_PPV_ARGS(&out.state));
+    if (FAILED(result) && rectangle_stage != nullptr) {
+        rectangle_stage.Reset(); // otra vez, sin la etapa de los rectángulos
+        continue;
+    }
+    break;
+    }
     if (FAILED(result)) {
         why = code_text("la tarjeta rechazó la operación", result);
         out.root.Reset();

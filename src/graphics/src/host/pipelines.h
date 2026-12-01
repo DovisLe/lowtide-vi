@@ -17,8 +17,10 @@
 //   cada vista de búfer del montón, y unos pocos de cálculo un directorio de memoria.
 #pragma once
 
+#include <compare>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,12 +85,43 @@ struct GraphicsState {
 constexpr std::int32_t topology_rectangles = 19;
 constexpr std::int32_t topology_quads = 32;
 
+// Dónde se va a dibujar y con qué forma: lo que una operación precompilada no dice y
+// hay que saber para crearla.
+struct BoundTargets {
+    DXGI_FORMAT colour[8] = {};
+    std::uint32_t colours = 0;
+    DXGI_FORMAT depth = DXGI_FORMAT_UNKNOWN;
+    std::uint32_t samples = 1;
+    std::uint32_t kind = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; // puntos, líneas o triángulos
+    bool rectangles = false;                                     // la lista dibuja rectángulos de consola
+
+    friend auto operator<=>(const BoundTargets&, const BoundTargets&) = default;
+};
+
 // Lo que se guarda de una operación del juego para poder crearla en la tarjeta.
 struct PipelineDescription {
     const ShaderSource* stages[stage_count] = {};
     bool has_state = false;
     GraphicsState state;
+    // Una operación precompilada: el juego da programas ya compilados para la consola y,
+    // en vez de un estado de dibujo, el bloque de registros de su tarjeta. No nombra
+    // destinos ni forma: se crea una en la tarjeta por cada juego de destinos con que
+    // se use.
+    bool per_targets = false;
+    std::vector<std::uint8_t> registers;
+    std::vector<std::uint8_t> layout;
+    // Estado que el juego cambió al derivarla de otra: piezas (su tipo y sus bytes, con
+    // el valor a +4) que se leen encima del estado que sale de los registros.
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint8_t>>> overrides;
 };
+
+// El estado de dibujo de una operación precompilada para unos destinos. De la capa de
+// referencia (`GraphicsState::precompiled`, `crates/victory-gpu/src/pipeline/host.rs`).
+GraphicsState precompiled_state(std::span<const std::uint8_t> registers, std::span<const std::uint8_t> layout,
+    const BoundTargets& bound);
+
+// Si la operación prueba o escribe profundidad o plantilla (sin crearla).
+bool uses_depth(const PipelineDescription& description);
 
 // Dónde van en la raíz las cosas de una etapa.
 struct StageBinding {
@@ -129,12 +162,20 @@ struct HostPipeline {
     std::vector<StageBinding> stages;
     bool compute = false;
     bool mesh = false;
-    bool rectangles = false; // el juego la dibuja con rectángulos de tres vértices
+    bool rectangles = false; // el juego la dibuja con rectángulos de tres vértices y no hay quien los complete
+    bool completes_rectangles = false; // lleva la etapa que dibuja el rectángulo entero
+    bool depth_used = false; // prueba o escribe profundidad o plantilla
 };
 
-// Crea la operación. Falso, con el motivo en una frase, si falta algo o la tarjeta la
-// rechaza.
-bool make_pipeline(ID3D12Device* device, const PipelineDescription& description, HostPipeline& out, std::string& why);
+// Crea la operación; `bound` solo cuenta para las precompiladas. Falso, con el motivo en
+// una frase, si falta algo o la tarjeta la rechaza.
+bool make_pipeline(ID3D12Device* device, const PipelineDescription& description, const BoundTargets& bound,
+    HostPipeline& out, std::string& why);
+
+// La etapa que completa los rectángulos de consola detrás de un sombreador de vértices
+// traducido (`dxil`): su texto, con las mismas salidas que él registro por registro.
+// Falso si su firma no se deja leer o no lleva posición. (rectangles.cpp)
+bool rectangle_stage_source(std::span<const std::uint8_t> dxil, std::string& source);
 
 // El formato de PC de un formato de la consola (los suyos de 16 bits de profundidad con
 // plantilla no existen en PC), y el formato en que la tarjeta puede dibujar.

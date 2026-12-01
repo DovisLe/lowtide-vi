@@ -37,6 +37,7 @@ add_library(lt_graphics STATIC
     src/host/samplers.h
     src/host/pipelines.cpp
     src/host/pipelines.h
+    src/host/rectangles.cpp
     src/host/shaders.cpp
     src/host/shaders.h
     src/fence.h
@@ -142,3 +143,18 @@ endif()
 
 add_test(NAME lt_sampler_tests COMMAND lt_sampler_tests)
 set_tests_properties(lt_sampler_tests PROPERTIES TIMEOUT 120)
+
+# La etapa que completa los rectángulos de consola.
+add_executable(lt_rectangle_tests
+    tests/rectangle_tests.cpp)
+target_link_libraries(lt_rectangle_tests PRIVATE lt_graphics d3dcompiler)
+target_include_directories(lt_rectangle_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../core/tests
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(lt_rectangle_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+    target_compile_options(lt_rectangle_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_test(NAME lt_rectangle_tests COMMAND lt_rectangle_tests)
+set_tests_properties(lt_rectangle_tests PROPERTIES TIMEOUT 120)

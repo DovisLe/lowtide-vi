@@ -1,8 +1,10 @@
 // Lo que comparten las piezas de la tarjeta (host.cpp, draw.cpp). No es para fuera.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -33,7 +35,9 @@ struct Texture {
     std::uint64_t bytes = 0;
     bool target = false;
     bool depth = false;
+    bool unordered = false; // la tarjeta escribe en ella por vistas de escritura
     bool filled = false; // su contenido ya se trajo de la memoria del juego
+    bool placed = false; // su clave no es un recurso del juego sino una dirección de su memoria
     bool cleared = false;
     float last_clear[4] = {};
 };
@@ -76,15 +80,29 @@ struct State {
 
     std::map<This, Texture> textures;
     // Las operaciones de dibujo que alguna lista ha puesto: creada, o por qué no.
+    // Crear una tarda (la tarjeta compila sus sombreadores) y el juego vigila que sus
+    // hilos no se queden parados: se crean en hilos aparte, y lo que las use mientras
+    // tanto espera un poco por fotograma o se salta.
     struct Made {
         HostPipeline pipeline;
-        bool usable = false;
+        std::string why;
+        double ms = 0;
+        std::atomic<int> status{0}; // 0 creándose, 1 creada, 2 no se pudo
+        bool counted = false;
+        bool per_targets = false;
     };
-    std::map<const PipelineDescription*, Made> pipelines;
+    // Las precompiladas, una por cada juego de destinos con que se usan.
+    std::map<std::pair<const PipelineDescription*, BoundTargets>, std::shared_ptr<Made>> pipelines;
+    double pipeline_wait_left_ms = 0;         // lo que este fotograma puede esperar aún por las de dibujo
+    double pipeline_wait_compute_left_ms = 0; // y por las de cálculo
+    std::uint64_t pipelines_awaited = 0;
+    double pipelines_awaited_ms = 0;
     std::uint64_t pipelines_made = 0;
     std::uint64_t pipelines_mesh = 0;
     std::uint64_t pipelines_compute = 0;
     std::uint64_t pipelines_rectangles = 0;
+    std::uint64_t pipelines_rectangles_whole = 0;
+    std::uint64_t pipelines_per_targets = 0;
     std::uint64_t pipelines_failed = 0;
     std::uint64_t pipeline_sets = 0;
     double pipeline_ms = 0;
@@ -100,6 +118,9 @@ struct State {
     std::vector<std::uint64_t> view_serial;    // qué vista del juego hay en cada posición (0: ninguna fija)
     std::vector<std::uint64_t> sampler_serial;
     std::map<std::uint32_t, This> view_texture; // posiciones del espejo que miran una textura, y cuál
+    std::map<std::uint32_t, This> view_written; // de ellas, las que son de escritura
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList6> mesh_list; // la misma lista, para los dibujos de mallas
+    std::map<std::pair<std::uint32_t, std::uint32_t>, Microsoft::WRL::ComPtr<ID3D12CommandSignature>> signatures;
     std::uint64_t mirrored_views_start = 0;    // el montón del juego que refleja cada espejo
     std::uint64_t mirrored_samplers_start = 0;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> target_views; // vistas de destino, en rueda
@@ -109,11 +130,15 @@ struct State {
     std::uint32_t target_step = 0;
     std::uint32_t depth_step = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> strides; // tabla auxiliar de pasos por vista
+    // Donde escriben los sombreadores lo que es de quien tradujo (marcas, fallos de
+    // página, contadores): nadie lo lee, pero sin él la tarjeta no deja dibujar.
+    Microsoft::WRL::ComPtr<ID3D12Resource> sink;
     std::uint32_t* strides_mapped = nullptr;
     std::map<std::string, std::uint64_t> draw_notes; // cuentas del camino de dibujo, por frase
     std::uint64_t draws = 0;
     std::uint64_t draws_done = 0;
     std::uint64_t dispatches = 0;
+    std::uint64_t dispatches_done = 0;
     This last_presented = nullptr;
     // La mezcla de los planos presentados (compose.cpp).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> compose_root;
@@ -175,8 +200,8 @@ struct Binding {
     std::uint32_t vertex_slots = 0;
     TargetRef colour[8];
     std::uint32_t colours = 0;
-    This depth = nullptr;
-    std::uint32_t depth_format = 0;
+    TargetRef depth;
+    bool has_depth = false;
 };
 
 inline namespace internal {
@@ -194,7 +219,8 @@ Texture* texture_for(State& s, This title);
 // juego coloca él mismo en su memoria no tienen objeto: su clave es su dirección).
 Texture* texture_described(State& s, This key, const ResourceDescription& description);
 DXGI_FORMAT typed(DXGI_FORMAT format);
-const HostPipeline* pipeline_for(State& s, const PipelineDescription* description);
+const HostPipeline* pipeline_for(State& s, const PipelineDescription* description, const BoundTargets& bound,
+    bool compute = false);
 
 // draw.cpp
 bool draw_start(State& s);

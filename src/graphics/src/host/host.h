@@ -36,8 +36,8 @@ struct PipelineDescription;
 struct TitleRoot;
 
 enum class OpKind : std::uint32_t {
-    clear_colour,   // borrar un destino de color entero: `resource`, `view_format`, `colour`
-    clear_depth,    // borrar uno de profundidad: `resource`, `a` = qué (1 profundidad, 2 plantilla), `colour[0]`, `b` = plantilla
+    clear_colour,   // borrar un destino de color entero: datos = TargetRef, `colour`
+    clear_depth,    // borrar uno de profundidad: datos = TargetRef, `a` = qué (1 profundidad, 2 plantilla), `colour[0]`, `b` = plantilla
     set_pipeline,   // poner una operación de dibujo: `pipeline`
     heaps,          // montones puestos: datos = HeapSpan por montón
     graphics_root,  // firma de raíz del juego: `root`
@@ -55,10 +55,15 @@ enum class OpKind : std::uint32_t {
     stencil_ref,    // `a`
     index_buffer,   // `b` = dirección, `a` = bytes, `c` = formato
     vertex_buffers, // `a` = primera ranura, datos = VertexView por búfer
-    targets,        // datos = TargetRef por destino de color; el de profundidad en `resource` y `view_format`
+    targets,        // datos = TargetRef por destino de color (`a` de ellos) y, si `b` no es 0, el de profundidad detrás
     draw,           // datos = vértices, instancias, primer vértice, primera instancia
     draw_indexed,   // datos = índices, instancias, primer índice, vértice base, primera instancia
     dispatch,       // datos = x, y, z
+    draw_mesh,      // datos = grupos en x
+    indirect,       // órdenes cuyos argumentos están en memoria: `a` = clase (0 dibujo, 1 con índices, 2 cálculo, 10 mallas),
+                    // `c` = bytes por orden, `b` = dirección de los argumentos, datos = cuántas como mucho
+    copy_buffer,    // copiar bytes entre memoria del juego: `b` = destino, `c` = origen, datos = cuántos (64 bits)
+    copy_texture,   // copiar una textura entera en otra: `resource` = destino, `b` = origen
     upscale,        // ampliar una imagen: de `b` (recurso) a `resource`; datos = ancho y alto dibujados, ancho y alto de salida
 };
 
@@ -76,10 +81,13 @@ struct VertexView {
     std::uint32_t stride = 0;
 };
 
+// Una vista de destino del juego: la textura y, si la dio, la descripción de la vista
+// (formato, clase, y el nivel y la capa que mira).
 struct TargetRef {
     This resource = nullptr;
     std::uint32_t view_format = 0; // 0 = el del recurso
-    std::uint32_t unused = 0;
+    std::uint32_t described = 0;
+    std::uint32_t description[6] = {};
 };
 
 // Una orden grabada por una lista del juego.
